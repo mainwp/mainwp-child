@@ -294,12 +294,13 @@ class MainWP_Child_Updates { //phpcs:ignore -- NOSONAR - multi methods.
         remove_all_filters( 'pre_set_site_transient_update_plugins' );
 
         // support cached premium plugins update info, hooking in the bulk_upgrade().
-        add_filter( 'pre_site_transient_update_plugins', array( $this, 'set_cached_update_plugins' ) );
+        add_filter( 'pre_site_transient_update_plugins', array( $this, 'set_cached_update_plugins' ), 10, 2 );
 
         $information['plugin_updates'] = get_plugin_updates();
 
         // phpcs:enable WordPress.WP.AlternativeFunctions
 
+        $is_batch       = count( $plugins ) > 1;
         $premiumPlugins = array();
         $premiumUpdates = get_option( 'mainwp_premium_updates' );
         if ( is_array( $premiumUpdates ) ) {
@@ -314,15 +315,17 @@ class MainWP_Child_Updates { //phpcs:ignore -- NOSONAR - multi methods.
             $plugins = $newPlugins;
         }
 
+        $rejected_plugins = array();
+
         try {
-            $plugins = $this->check_update_requires( $plugins );
+            $plugins = $this->check_update_requires( $plugins, $is_batch, $rejected_plugins );
         } catch ( MainWP_Exception $e ) {
             $message = $e->getMessage();
             MainWP_Helper::instance()->error( $message );
         }
 
-        if ( count( $plugins ) > 0 ) {
-            $this->to_update_plugins( $information, $plugins );
+        if ( ! empty( $plugins ) || ! empty( $rejected_plugins ) ) {
+            $this->to_update_plugins( $information, $plugins, $rejected_plugins );
         }
 
         // support cached premium plugins update info, hooking in the bulk_upgrade().
@@ -349,7 +352,7 @@ class MainWP_Child_Updates { //phpcs:ignore -- NOSONAR - multi methods.
             $premiumUpgrader = new \Plugin_Upgrader( new \Bulk_Plugin_Upgrader_Skin( compact( 'nonce', 'url' ) ) );
         }
 
-        if ( empty( $plugins ) && empty( $premiumPlugins ) ) {
+        if ( empty( $plugins ) && empty( $premiumPlugins ) && empty( $rejected_plugins ) ) {
             MainWP_Helper::instance()->error( esc_html__( 'Invalid request!', 'mainwp-child' ) );
         }
 
@@ -359,74 +362,112 @@ class MainWP_Child_Updates { //phpcs:ignore -- NOSONAR - multi methods.
     }
 
     /**
-     * Method check_update_requires()
+     * Check the requirements supplied with a pending plugin update.
      *
-     * Check update requires.
+     * Missing requirements are allowed. A provider value of an unexpected type
+     * makes the offer incompatible and must not be passed to the upgrader.
      *
-     * @param array $plugins     An array containing plugins to be updated.
-     *
-     * @return array An array of available plugins updates.
-     * @throws MainWP_Exception|MainWP_Exception Error MainWP_Exception.
+     * @param object|null $update Pending plugin update metadata.
+     * @return array PHP and WordPress compatibility flags.
      */
-    private function check_update_requires( $plugins ) {
-        if ( ! function_exists( 'is_php_version_compatible' ) || ! is_array( $plugins ) ) {
-            return $plugins;
-        }
+    public static function get_plugin_update_compatibility( $update ) {
+        $requires_php = $update->requires_php ?? null;
+        $requires_wp  = $update->requires ?? null;
 
-        $tmpPlugins = array();
-        foreach ( $plugins as $plugin ) {
-
-            $plugin_data = array(
-                'requires'     => '',
-                'requires_php' => '',
-            );
-
-            $plugin_data = array_merge( $plugin_data, get_plugin_data( WP_PLUGIN_DIR . '/' . $plugin ) );
-
-            // Check for headers in the plugin's PHP file, give precedence to the plugin headers.
-            $plugin_data['requires']     = ! empty( $plugin_data['RequiresWP'] ) ? $plugin_data['RequiresWP'] : $plugin_data['requires'];
-            $plugin_data['requires_php'] = ! empty( $plugin_data['RequiresPHP'] ) ? $plugin_data['RequiresPHP'] : $plugin_data['requires_php'];
-
-            $plugin_data['wp_compatible']  = is_wp_version_compatible( $plugin_data['requires'] );
-            $plugin_data['php_compatible'] = is_php_version_compatible( $plugin_data['requires_php'] );
-
-            if ( ! $plugin_data['wp_compatible'] || ! $plugin_data['php_compatible'] ) {
-                // Current WordPress or PHP versions do not meet minimum requirements for update.
-                if ( 1 === count( $plugins ) ) {
-                    throw new MainWP_Exception( 'Current WordPress or PHP versions do not meet minimum requirements for update.' );
-                }
-                continue;
-            }
-
-            $tmpPlugins[] = $plugin;
-        }
-        return $tmpPlugins;
+        return array(
+            'php_compatible' => null === $requires_php || ( is_string( $requires_php ) && is_php_version_compatible( $requires_php ) ),
+            'wp_compatible'  => null === $requires_wp || ( is_string( $requires_wp ) && is_wp_version_compatible( $requires_wp ) ),
+        );
     }
 
     /**
-     * Method to_update_plugins()
+     * Keep eligible updates and record the reason for each rejected plugin in a batch.
      *
-     * Complete the plugins update process.
+     * @param array $plugins          Plugin files requested for update.
+     * @param bool  $is_batch         Whether the original request included multiple plugins.
+     * @param array $rejected_plugins Per-plugin errors for rejected requests.
+     * @return array Plugin files eligible for update.
+     * @throws MainWP_Exception When a single requested plugin is incompatible.
+     */
+    private function check_update_requires( $plugins, $is_batch, &$rejected_plugins ) {
+        if ( ! function_exists( 'is_php_version_compatible' ) || ! function_exists( 'is_wp_version_compatible' ) || ! is_array( $plugins ) ) {
+            return $plugins;
+        }
+
+        $plugin_updates = get_plugin_updates();
+        if ( ! is_array( $plugin_updates ) ) {
+            $plugin_updates = array();
+        }
+
+        $eligible = array();
+
+        foreach ( $plugins as $plugin ) {
+            $update        = $plugin_updates[ $plugin ]->update ?? null;
+            $compatibility = self::get_plugin_update_compatibility( $update );
+
+            if ( $compatibility['php_compatible'] && $compatibility['wp_compatible'] ) {
+                $eligible[] = $plugin;
+                continue;
+            }
+
+            $requires_php = $update->requires_php ?? null;
+            $requires_wp  = $update->requires ?? null;
+            if ( ( null !== $requires_php && ! is_string( $requires_php ) ) || ( null !== $requires_wp && ! is_string( $requires_wp ) ) ) {
+                $code    = 'mainwp_invalid_plugin_update_requirements';
+                $message = __( 'The plugin update provides invalid PHP or WordPress version requirements.', 'mainwp-child' );
+            } elseif ( ! $compatibility['wp_compatible'] ) {
+                $code    = 'incompatible_wp_required_version';
+                $message = __( 'The new plugin version requires a newer version of WordPress.', 'mainwp-child' );
+            } else {
+                $code    = 'incompatible_php_required_version';
+                $message = __( 'The new plugin version requires a newer version of PHP.', 'mainwp-child' );
+            }
+
+            if ( ! $is_batch ) {
+                throw new MainWP_Exception( esc_html( $message ) );
+            }
+
+            $rejected_plugins[ $plugin ] = new \WP_Error( $code, $message );
+        }
+
+        return $eligible;
+    }
+
+    /**
+     * Run eligible plugin updates and report the results for all requested plugins.
      *
-     * @param array $information An array containing the synchronization information.
-     * @param array $plugins     An array containing plugins to be updated.
-     *
+     * @param array $information      An array containing the synchronization information.
+     * @param array $plugins          Plugin files eligible for update.
+     * @param array $rejected_plugins Per-plugin errors from the compatibility check.
      * @uses \MainWP\Child\MainWP_Helper::instance()->error()
      *
      * @used-by MainWP_Child_Updates::upgrade_plugin() Initiate the plugin update process.
      */
-    private function to_update_plugins( &$information, $plugins ) { //phpcs:ignore -- NOSONAR - complex.
+    private function to_update_plugins( &$information, $plugins, $rejected_plugins ) { //phpcs:ignore -- NOSONAR - complex.
         $failed = true;
-            // fix updates for Yithemes premium plugins that hook into upgrader_pre_download.
-        $url   = 'update.php?action=update-selected&amp;plugins=' . rawurlencode( implode( ',', $plugins ) );
-        $nonce = 'bulk-update-plugins';
+        $result = $rejected_plugins;
 
-        do_action( 'mainwp_child_before_update', 'plugin', $plugins );
+        if ( ! empty( $plugins ) ) {
+            // Fix updates for Yithemes premium plugins that hook into upgrader_pre_download.
+            $url   = 'update.php?action=update-selected&amp;plugins=' . rawurlencode( implode( ',', $plugins ) );
+            $nonce = 'bulk-update-plugins';
 
-        $upgrader = new \Plugin_Upgrader( new \Bulk_Plugin_Upgrader_Skin( compact( 'nonce', 'url' ) ) );
-        $result   = $upgrader->bulk_upgrade( $plugins );
+            do_action( 'mainwp_child_before_update', 'plugin', $plugins );
 
-        do_action( 'mainwp_child_after_update', 'plugin', $result, $plugins );
+            $upgrader       = new \Plugin_Upgrader( new \Bulk_Plugin_Upgrader_Skin( compact( 'nonce', 'url' ) ) );
+            $upgrade_result = $upgrader->bulk_upgrade( $plugins );
+
+            do_action( 'mainwp_child_after_update', 'plugin', $upgrade_result, $plugins );
+
+            if ( is_array( $upgrade_result ) ) {
+                $result += $upgrade_result;
+            } elseif ( ! empty( $rejected_plugins ) ) {
+                // Keep the batch result complete when the upgrader cannot start.
+                foreach ( $plugins as $plugin ) {
+                    $result[ $plugin ] = new \WP_Error( 'mainwp_plugin_update_failed', __( 'The plugin update could not be started.', 'mainwp-child' ) );
+                }
+            }
+        }
 
         if ( ! empty( $result ) ) {
 
@@ -1055,40 +1096,52 @@ class MainWP_Child_Updates { //phpcs:ignore -- NOSONAR - multi methods.
     }
 
     /**
-     * Method set_cached_update_plugins()
+     * Merge cached premium plugin updates with the existing plugin update transient.
      *
-     * Support cached premium plugins update info, hooking in the bulk_upgrade().
+     * @param mixed  $false_value    Short-circuit value.
+     * @param string $_transient_data Transient name.
      *
-     * @param bool   $false_value true|false.
-     * @param object $_transient_data Contains the transient data.
-     *
-     * @uses get_site_transient() Retrieves the value of a site transient.
-     * @see https://developer.wordpress.org/reference/functions/get_site_transient/
-     *
-     * @return object $_transient_data Contains the updated transient data.
+     * @return mixed Original short-circuit value or merged update transient.
      */
-    public function set_cached_update_plugins( $false_value = false, $_transient_data = null ) {
+    public function set_cached_update_plugins( $false_value = false, $_transient_data = null ) { // phpcs:ignore Generic.CodeAnalysis.UnusedFunctionParameter.FoundAfterLastUsed -- Preserve the optional transient-name argument for callback compatibility.
 
-        if ( ! is_object( $_transient_data ) ) {
-            $_transient_data = new \stdClass();
+        // Retrieve the original transient without triggering this filter again.
+        remove_filter( 'pre_site_transient_update_plugins', array( $this, 'set_cached_update_plugins' ) );
+
+        try {
+            $update_plugins = get_site_transient( 'update_plugins' );
+        } finally {
+            add_filter( 'pre_site_transient_update_plugins', array( $this, 'set_cached_update_plugins' ), 10, 2 );
         }
 
-        $pre                = false;
+        if ( ! is_object( $update_plugins ) ) {
+            $update_plugins = new \stdClass();
+        }
+
+        if ( ! isset( $update_plugins->response ) || ! is_array( $update_plugins->response ) ) {
+            $update_plugins->response = array();
+        }
+
         $cached_update_info = get_site_transient( 'mainwp_update_plugins_cached' );
-        if ( is_array( $cached_update_info ) && count( $cached_update_info ) > 0 ) {
-            foreach ( $cached_update_info as $slug => $info ) {
-                if ( ! isset( $_transient_data->response[ $slug ] ) && isset( $info->update ) ) {
-                    $_transient_data->response[ $slug ] = $info->update;
-                    $pre                                = true;
-                }
-            }
-        }
 
-        if ( false === $pre ) {
+        if ( ! is_array( $cached_update_info ) || empty( $cached_update_info ) ) {
             return $false_value;
         }
 
-        return $_transient_data;
+        $pre = false;
+
+        foreach ( $cached_update_info as $slug => $info ) {
+            if ( ! isset( $update_plugins->response[ $slug ] ) && isset( $info->update ) ) {
+                $update_plugins->response[ $slug ] = $info->update;
+                $pre                               = true;
+            }
+        }
+
+        if ( ! $pre ) {
+            return $false_value;
+        }
+
+        return $update_plugins;
     }
 
     /**
