@@ -149,40 +149,43 @@ class MainWP_Child_Back_WP_Up { //phpcs:ignore -- NOSONAR - multi methods.
 
         require_once ABSPATH . 'wp-admin/includes/plugin.php'; // NOSONAR - WP compatible.
 
+        $backwpup_file = MainWP_Helper::get_active_backwpup_file();
+        if ( '' === $backwpup_file ) {
+            return;
+        }
+
+        $backwpup_dir = dirname( $backwpup_file );
+        $is_pro       = 'backwpup-pro' === basename( $backwpup_dir );
+
         try {
-
-            if ( is_plugin_active( 'backwpup-pro/backwpup.php' ) && file_exists( plugin_dir_path( __FILE__ ) . '../../backwpup-pro/backwpup.php' ) ) {
-                $file_path1 = plugin_dir_path( __FILE__ ) . '../../backwpup-pro/backwpup.php';
-                $file_path2 = plugin_dir_path( __FILE__ ) . '../../backwpup-pro/inc/Pro/class-pro.php';
-
-                if ( ! file_exists( $file_path2 ) ) {
-                    $file_path2 = plugin_dir_path( __FILE__ ) . '../../backwpup-pro/inc/pro/class-pro.php';
+            if ( $is_pro ) {
+                $pro_file = $backwpup_dir . '/inc/Pro/class-pro.php';
+                if ( ! file_exists( $pro_file ) ) {
+                    $pro_file = $backwpup_dir . '/inc/pro/class-pro.php';
                 }
 
-                MainWP_Helper::check_files_exists( array( $file_path1, $file_path2 ) );
-                require_once $file_path1; // NOSONAR - WP compatible.
-                require_once $file_path2; // NOSONAR - WP compatible.
-                $this->is_backwpup_installed = true;
-                $this->is_backwpup_pro       = true;
-            } elseif ( is_plugin_active( 'backwpup/backwpup.php' ) && file_exists( plugin_dir_path( __FILE__ ) . '../../backwpup/backwpup.php' ) ) {
-                $file_path = plugin_dir_path( __FILE__ ) . '../../backwpup/backwpup.php';
-                MainWP_Helper::check_files_exists( array( $file_path ) );
-                require_once $file_path; // NOSONAR - WP compatible.
-                $this->is_backwpup_installed = true;
+                MainWP_Helper::check_files_exists( array( $backwpup_file, $pro_file ) );
+                require_once $backwpup_file; // NOSONAR - WP compatible.
+                require_once $pro_file; // NOSONAR - WP compatible.
+            } else {
+                MainWP_Helper::check_files_exists( $backwpup_file );
+                require_once $backwpup_file; // NOSONAR - WP compatible.
             }
 
-            if ( $this->is_backwpup_installed ) {
-                MainWP_Helper::instance()->check_classes_exists( '\BackWPup' );
+            MainWP_Helper::instance()->check_classes_exists( '\BackWPup' );
 
-                // Check the backwpup version and use the appropriate method.
-                $this->init_backwpup_instance();
+            $this->is_backwpup_installed = true;
+            $this->is_backwpup_pro       = $is_pro;
 
-                add_action( 'admin_init', array( $this, 'init_download_backup' ) );
-                add_filter( 'mainwp_site_sync_others_data', array( $this, 'sync_others_data' ), 10, 2 );
-                add_action( 'backwpup_end_job', array( $this, 'log_successful_backup' ), 10, 3 );
-            }
+            // Check the BackWPup version and use the appropriate method.
+            $this->init_backwpup_instance();
+
+            add_action( 'admin_init', array( $this, 'init_download_backup' ) );
+            add_filter( 'mainwp_site_sync_others_data', array( $this, 'sync_others_data' ), 10, 2 );
+            add_action( 'backwpup_end_job', array( $this, 'log_successful_backup' ), 10, 3 );
         } catch ( MainWP_Exception $e ) {
             $this->is_backwpup_installed = false;
+            $this->is_backwpup_pro       = false;
         }
     }
 

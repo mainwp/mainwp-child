@@ -1227,7 +1227,7 @@ class MainWP_Child_Updates { //phpcs:ignore -- NOSONAR - multi methods.
             return;
         }
 
-        if ( 'update_plugin' === $premium_action || 'plugin' === $legacy_type ) {
+        if ( ( 'update_plugin' === $premium_action || 'plugin' === $legacy_type ) && MainWP_Helper::has_updraftplus_premium_addons() ) {
             MainWP_Child_Updraft_Plus_Backups::register_premium_update_guards();
         }
 
