@@ -180,7 +180,8 @@ class MainWP_Child_Back_WP_Up { //phpcs:ignore -- NOSONAR - multi methods.
             // Check the BackWPup version and use the appropriate method.
             $this->init_backwpup_instance();
 
-            add_action( 'admin_init', array( $this, 'init_download_backup' ) );
+            // Download handlers must finish before the auto-click script can produce output.
+            add_action( 'admin_footer', array( $this, 'init_download_backup' ) );
             add_filter( 'mainwp_site_sync_others_data', array( $this, 'sync_others_data' ), 10, 2 );
             add_action( 'backwpup_end_job', array( $this, 'log_successful_backup' ), 10, 3 );
         } catch ( MainWP_Exception $e ) {
@@ -3293,17 +3294,25 @@ class MainWP_Child_Back_WP_Up { //phpcs:ignore -- NOSONAR - multi methods.
     }
 
     /**
-     * Initiate download link.
+     * Render the auto-click helper for a Dashboard-initiated backup download.
      */
     public function init_download_backup() {
-        $page = isset( $_GET['page'] ) ? sanitize_text_field( wp_unslash( $_GET['page'] ) ) : '';  // phpcs:ignore -- NOSONAR
-        if ( empty( $page ) || 'backwpupbackups' !== $page ) {
+        // phpcs:disable WordPress.Security.NonceVerification.Recommended -- Navigation parameters only; BackWPup authorizes the clicked download.
+        if ( ! isset( $_GET['page'], $_GET['download_click_id'] ) || ! is_string( $_GET['page'] ) || ! is_string( $_GET['download_click_id'] ) ) {
+            return;
+        }
+
+        $page              = sanitize_text_field( wp_unslash( $_GET['page'] ) );
+        $download_click_id = filter_var( wp_unslash( $_GET['download_click_id'] ), FILTER_VALIDATE_INT, array( 'options' => array( 'min_range' => 1 ) ) );
+        // phpcs:enable WordPress.Security.NonceVerification.Recommended
+
+        if ( 'backwpupbackups' !== $page || false === $download_click_id ) {
             return;
         }
         ?>
         <script type="text/javascript">
             var dlClicked = false;
-            var download_click_id = <?php echo intval( $_GET['download_click_id'] );  // phpcs:ignore -- NOSONAR ?>;
+            var download_click_id = <?php echo (int) $download_click_id; ?>;
             document.addEventListener("DOMContentLoaded", function (event) {
                 if (dlClicked === false) {
                     var downloadLink = document.querySelector(`a.backup-download-link[data-jobid="${download_click_id}"]`);
