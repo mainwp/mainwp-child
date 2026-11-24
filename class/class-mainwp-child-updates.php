@@ -364,8 +364,8 @@ class MainWP_Child_Updates { //phpcs:ignore -- NOSONAR - multi methods.
     /**
      * Check the requirements supplied with a pending plugin update.
      *
-     * Missing requirements are allowed. A provider value of an unexpected type
-     * makes the offer incompatible and must not be passed to the upgrader.
+     * Missing requirements and WordPress.org's false values mean no minimum.
+     * Other unexpected types make the offer incompatible and must not reach the upgrader.
      *
      * @param object|null $update Pending plugin update metadata.
      * @return array PHP and WordPress compatibility flags.
@@ -375,8 +375,8 @@ class MainWP_Child_Updates { //phpcs:ignore -- NOSONAR - multi methods.
         $requires_wp  = $update->requires ?? null;
 
         return array(
-            'php_compatible' => null === $requires_php || ( is_string( $requires_php ) && is_php_version_compatible( $requires_php ) ),
-            'wp_compatible'  => null === $requires_wp || ( is_string( $requires_wp ) && is_wp_version_compatible( $requires_wp ) ),
+            'php_compatible' => null === $requires_php || false === $requires_php || ( is_string( $requires_php ) && is_php_version_compatible( $requires_php ) ),
+            'wp_compatible'  => null === $requires_wp || false === $requires_wp || ( is_string( $requires_wp ) && is_wp_version_compatible( $requires_wp ) ),
         );
     }
 
@@ -412,7 +412,9 @@ class MainWP_Child_Updates { //phpcs:ignore -- NOSONAR - multi methods.
 
             $requires_php = $update->requires_php ?? null;
             $requires_wp  = $update->requires ?? null;
-            if ( ( null !== $requires_php && ! is_string( $requires_php ) ) || ( null !== $requires_wp && ! is_string( $requires_wp ) ) ) {
+            $invalid_php  = null !== $requires_php && false !== $requires_php && ! is_string( $requires_php );
+            $invalid_wp   = null !== $requires_wp && false !== $requires_wp && ! is_string( $requires_wp );
+            if ( $invalid_php || $invalid_wp ) {
                 $code    = 'mainwp_invalid_plugin_update_requirements';
                 $message = __( 'The plugin update provides invalid PHP or WordPress version requirements.', 'mainwp-child' );
             } elseif ( ! $compatibility['wp_compatible'] ) {

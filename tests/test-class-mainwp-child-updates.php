@@ -61,10 +61,10 @@ class Test_MainWP_Child_Updates extends WP_UnitTestCase {
     /**
      * Create a plugin update object.
      *
-     * @param string $slug        Plugin slug.
-     * @param string $new_version New plugin version.
-     * @param string $requires    Required WordPress version.
-     * @param string $requires_php Required PHP version.
+     * @param string       $slug         Plugin slug.
+     * @param string       $new_version  New plugin version.
+     * @param string|false $requires     Required WordPress version, or no declared minimum.
+     * @param string|false $requires_php Required PHP version, or no declared minimum.
      *
      * @return object
      */
@@ -259,6 +259,143 @@ class Test_MainWP_Child_Updates extends WP_UnitTestCase {
     }
 
     /**
+     * Requirement values accepted by WordPress.org and malformed provider values.
+     *
+     * @return array
+     */
+    public static function pending_requirement_values() {
+        return array(
+            'missing'               => array( array(), true, true, '' ),
+            'null'                  => array( array( 'requires' => null, 'requires_php' => null ), true, true, '' ),
+            'empty strings'         => array( array( 'requires' => '', 'requires_php' => '' ), true, true, '' ),
+            'both false'            => array( array( 'requires' => false, 'requires_php' => false ), true, true, '' ),
+            'EU VAT offer'          => array( array( 'requires' => '6.1', 'requires_php' => false ), true, true, '' ),
+            'Product Labels offer'  => array( array( 'requires' => '4.9', 'requires_php' => false ), true, true, '' ),
+            'false WordPress'       => array( array( 'requires' => false, 'requires_php' => '7.4' ), true, true, '' ),
+            'compatible minimums'   => array( array( 'requires' => '6.2', 'requires_php' => '7.4' ), true, true, '' ),
+            'false PHP newer WP'    => array( array( 'requires' => '999.0', 'requires_php' => false ), true, false, 'incompatible_wp_required_version' ),
+            'false WP newer PHP'    => array( array( 'requires' => false, 'requires_php' => '999.0' ), false, true, 'incompatible_php_required_version' ),
+            'both newer'            => array( array( 'requires' => '999.0', 'requires_php' => '999.0' ), false, false, 'incompatible_wp_required_version' ),
+            'PHP array'             => array( array( 'requires_php' => array( '7.4' ) ), false, true, 'mainwp_invalid_plugin_update_requirements' ),
+            'WordPress object'      => array( array( 'requires' => (object) array( 'minimum' => '6.2' ) ), true, false, 'mainwp_invalid_plugin_update_requirements' ),
+            'PHP true'              => array( array( 'requires_php' => true ), false, true, 'mainwp_invalid_plugin_update_requirements' ),
+            'WordPress true'        => array( array( 'requires' => true ), true, false, 'mainwp_invalid_plugin_update_requirements' ),
+            'PHP zero'              => array( array( 'requires_php' => 0 ), false, true, 'mainwp_invalid_plugin_update_requirements' ),
+            'WordPress zero'        => array( array( 'requires' => 0 ), true, false, 'mainwp_invalid_plugin_update_requirements' ),
+            'false PHP invalid WP'  => array( array( 'requires' => array( '6.2' ), 'requires_php' => false ), true, false, 'mainwp_invalid_plugin_update_requirements' ),
+            'false WP invalid PHP'  => array( array( 'requires' => false, 'requires_php' => (object) array( 'minimum' => '7.4' ) ), false, true, 'mainwp_invalid_plugin_update_requirements' ),
+        );
+    }
+
+    /**
+     * Sync flags and single/batch guards agree on undeclared and invalid minimums.
+     *
+     * @dataProvider pending_requirement_values
+     *
+     * @param array  $requirements   Candidate requirements.
+     * @param bool   $php_compatible Expected PHP compatibility.
+     * @param bool   $wp_compatible  Expected WordPress compatibility.
+     * @param string $error_code     Expected rejection code, or an empty string.
+     */
+    public function test_pending_update_requirement_values( $requirements, $php_compatible, $wp_compatible, $error_code ) {
+        $offer = (object) array_merge( array( 'new_version' => '2.0' ), $requirements );
+
+        $this->assertSame(
+            array( 'php_compatible' => $php_compatible, 'wp_compatible' => $wp_compatible ),
+            MainWP_Child_Updates::get_plugin_update_compatibility( $offer )
+        );
+
+        if ( ! function_exists( 'get_plugins' ) ) {
+            require_once ABSPATH . 'wp-admin/includes/plugin.php';
+        }
+        if ( ! function_exists( 'get_plugin_updates' ) ) {
+            require_once ABSPATH . 'wp-admin/includes/update.php';
+        }
+
+        $previous_cache = wp_cache_get( 'plugins', 'plugins' );
+        wp_cache_set( 'plugins', array( '' => array( 'requirements.php' => array( 'Version' => '1.0' ) ) ), 'plugins' );
+        set_site_transient( 'update_plugins', (object) array( 'response' => array( 'requirements.php' => $offer ) ) );
+
+        try {
+            $guard = new ReflectionMethod( MainWP_Child_Updates::class, 'check_update_requires' );
+            if ( PHP_VERSION_ID < 80100 ) {
+                $guard->setAccessible( true );
+            }
+
+            $rejected = array();
+            $eligible = $guard->invokeArgs( $this->updates, array( array( 'requirements.php' ), true, &$rejected ) );
+
+            if ( '' === $error_code ) {
+                $this->assertSame( array( 'requirements.php' ), $eligible );
+                $this->assertSame( array(), $rejected );
+                $this->assertSame(
+                    array( 'requirements.php' ),
+                    $guard->invokeArgs( $this->updates, array( array( 'requirements.php' ), false, &$rejected ) )
+                );
+            } else {
+                $this->assertSame( array(), $eligible );
+                $this->assertSame( $error_code, $rejected['requirements.php']->get_error_code() );
+                $this->expectException( \MainWP\Child\MainWP_Exception::class );
+                $this->expectExceptionMessage( $rejected['requirements.php']->get_error_message() );
+                $guard->invokeArgs( $this->updates, array( array( 'requirements.php' ), false, &$rejected ) );
+            }
+        } finally {
+            if ( false === $previous_cache ) {
+                wp_cache_delete( 'plugins', 'plugins' );
+            } else {
+                wp_cache_set( 'plugins', $previous_cache, 'plugins' );
+            }
+        }
+    }
+
+    /**
+     * Undeclared PHP minimums also remain eligible when offers come from the cache.
+     */
+    public function test_cached_offers_with_false_php_requirements_are_eligible() {
+        if ( ! function_exists( 'get_plugins' ) ) {
+            require_once ABSPATH . 'wp-admin/includes/plugin.php';
+        }
+        if ( ! function_exists( 'get_plugin_updates' ) ) {
+            require_once ABSPATH . 'wp-admin/includes/update.php';
+        }
+
+        $cached_updates = array(
+            'eu-vat-for-woocommerce/eu-vat-for-woocommerce.php' => (object) array(
+                'update' => $this->create_plugin_update( 'eu-vat-for-woocommerce', '4.8.3', '6.1', false ),
+            ),
+            'aco-product-labels-for-woocommerce/start.php' => (object) array(
+                'update' => $this->create_plugin_update( 'aco-product-labels-for-woocommerce', '1.5.18', '4.9', false ),
+            ),
+        );
+
+        $previous_cache = wp_cache_get( 'plugins', 'plugins' );
+        $installed      = array_fill_keys( array_keys( $cached_updates ), array( 'Version' => '1.0' ) );
+        wp_cache_set( 'plugins', array( '' => $installed ), 'plugins' );
+
+        try {
+            $merged = $this->get_merged_updates( false, $cached_updates );
+            $this->assertCount( 2, $merged->response );
+
+            $guard = new ReflectionMethod( MainWP_Child_Updates::class, 'check_update_requires' );
+            if ( PHP_VERSION_ID < 80100 ) {
+                $guard->setAccessible( true );
+            }
+
+            $rejected = array();
+            $eligible = $guard->invokeArgs( $this->updates, array( array_keys( $cached_updates ), true, &$rejected ) );
+
+            $this->assertSame( array_keys( $cached_updates ), $eligible );
+            $this->assertSame( array(), $rejected );
+        } finally {
+            if ( false === $previous_cache ) {
+                wp_cache_delete( 'plugins', 'plugins' );
+            } else {
+                wp_cache_set( 'plugins', $previous_cache, 'plugins' );
+            }
+        }
+    }
+
+    /**
      * A mixed batch keeps eligible plugins and retains errors for incompatible or malformed offers.
      */
     public function test_pending_requirements_keep_a_rejection_for_each_ineligible_plugin() {
@@ -281,6 +418,7 @@ class Test_MainWP_Child_Updates extends WP_UnitTestCase {
                 'requires'    => (object) array( 'minimum' => '7.1' ),
             ),
             'compatible.php'    => (object) array( 'new_version' => '2.0' ),
+            'undeclared.php'    => (object) array( 'new_version' => '2.0', 'requires_php' => false, 'requires' => false ),
         );
 
         $installed = array_fill_keys(
@@ -305,7 +443,7 @@ class Test_MainWP_Child_Updates extends WP_UnitTestCase {
             $rejected = array();
             $eligible = $guard->invokeArgs( $this->updates, array( array_keys( $offers ), true, &$rejected ) );
 
-            $this->assertSame( array( 'compatible.php' ), $eligible );
+            $this->assertSame( array( 'compatible.php', 'undeclared.php' ), $eligible );
             $this->assertSame(
                 array(
                     'php.php'           => 'incompatible_php_required_version',

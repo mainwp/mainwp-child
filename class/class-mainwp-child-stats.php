@@ -1614,6 +1614,31 @@ class MainWP_Child_Stats { //phpcs:ignore -- NOSONAR - multi methods.
                 continue;
             }
 
+            if (
+                function_exists( 'is_php_version_compatible' ) &&
+                function_exists( 'is_wp_version_compatible' )
+            ) {
+                $plugin_data = array(
+                    'requires'     => '',
+                    'requires_php' => '',
+                );
+
+                $plugin_base_dir = ! empty( $out['mu'] ) ? WPMU_PLUGIN_DIR : WP_PLUGIN_DIR;
+                if ( ! empty( $out['slug'] ) && file_exists( $plugin_base_dir . '/' . $out['slug'] ) ) {
+                    $data = get_plugin_data( $plugin_base_dir . '/' . $out['slug'] );
+                    if ( is_array( $data ) ) {
+                        $plugin_data = array_merge( $plugin_data, $data );
+                    }
+                }
+
+                // Check for headers in the plugin's PHP file, give precedence to the plugin headers.
+                $plugin_data['requires']     = ! empty( $plugin_data['RequiresWP'] ) ? $plugin_data['RequiresWP'] : $plugin_data['requires'];
+                $plugin_data['requires_php'] = ! empty( $plugin_data['RequiresPHP'] ) ? $plugin_data['RequiresPHP'] : $plugin_data['requires_php'];
+
+                $out['installed_wp_compatible']  = is_wp_version_compatible( $plugin_data['requires'] );
+                $out['installed_php_compatible'] = is_php_version_compatible( $plugin_data['requires_php'] );
+            }
+
             $results[] = $out;
 
         }
