@@ -309,6 +309,214 @@ class TarArchiverBudgetTest extends WP_UnitTestCase {
 		}
 	}
 
+	public function test_native_gzip_checkpoint_rewinds_an_uncommitted_member() {
+		$this->archive_path .= '.gz';
+		$a = new Tar_Archiver( MainWP_Backup::get(), 'tar.gz' );
+		$a->set_gzip_checkpoint( array() );
+		$a->create( $this->archive_path );
+		$add = new ReflectionMethod( Tar_Archiver::class, 'add_file_from_string' );
+		$add->setAccessible( true );
+		$add->invoke( $a, 'first.txt', 'first contents' );
+		$a->close();
+		$checkpoint = $a->get_gzip_checkpoint();
+		$this->assertSame( 1, $checkpoint['tar_position'] );
+		$this->assertSame( filesize( $this->archive_path ), $checkpoint['offset'] );
+		$prefix = file_get_contents( $this->archive_path );
+		file_put_contents( $this->archive_path, substr( gzencode( 'unfinished member' ), 0, -8 ), FILE_APPEND );
+		$b = new Tar_Archiver( MainWP_Backup::get(), 'tar.gz' );
+		$b->set_gzip_checkpoint( $checkpoint );
+		$b->prepare_append( $this->archive_path );
+		$this->assertSame( $prefix, file_get_contents( $this->archive_path ) );
+		$add->invoke( $b, 'first.txt', 'must not replace first' );
+		$add->invoke( $b, 'second.txt', 'second contents' );
+		$b->close();
+		$this->assertSame( 2, $b->get_gzip_checkpoint()['tar_position'] );
+		$reader = new Tar_Archiver( MainWP_Backup::get(), 'tar.gz' );
+		$reader->read( $this->archive_path );
+		try {
+			$this->assertSame( 'first contents', $reader->get_from_name( 'first.txt' ) );
+			$this->assertSame( 'second contents', $reader->get_from_name( 'second.txt' ) );
+		} finally {
+			$reader->close();
+		}
+	}
+
+	/** @dataProvider checkpoint_tail_cases */
+	public function test_native_gzip_replays_only_committed_entries( $tail ) {
+		$this->archive_path .= '.gz';
+		$add = new ReflectionMethod( Tar_Archiver::class, 'add_file_from_string' );
+		$add->setAccessible( true );
+		$a = new Tar_Archiver( MainWP_Backup::get(), 'tar.gz' );
+		$a->set_gzip_checkpoint( array() );
+		$a->create( $this->archive_path );
+		$add->invoke( $a, 'first.txt', 'original' );
+		$this->assertSame( 0, $a->get_gzip_checkpoint()['tar_position'], 'An open member must not advance committed state.' );
+		$a->close();
+		$checkpoint = $a->get_gzip_checkpoint();
+		$prefix = file_get_contents( $this->archive_path );
+		$add_tail = new Tar_Archiver( MainWP_Backup::get(), 'tar.gz' );
+		$add_tail->append( $this->archive_path );
+		$add->invoke( $add_tail, 'second.txt', 'uncommitted contents' );
+		$add_tail->close();
+		if ( 'partial' === $tail ) {
+			$handle = fopen( $this->archive_path, 'r+b' );
+			ftruncate( $handle, filesize( $this->archive_path ) - 8 );
+			fclose( $handle );
+		}
+		$b = new Tar_Archiver( MainWP_Backup::get(), 'tar.gz' );
+		$b->set_gzip_checkpoint( $checkpoint );
+		$b->prepare_append( $this->archive_path );
+		$this->assertSame( $prefix, file_get_contents( $this->archive_path ), 'A closed but unpublished member must also be replayed.' );
+		$add->invoke( $b, 'first.txt', 'must not replace original' );
+		$add->invoke( $b, 'second.txt', 'replayed contents' );
+		$b->close();
+		$this->assertSame( 2, $b->get_gzip_checkpoint()['tar_position'] );
+		$reader = new Tar_Archiver( MainWP_Backup::get(), 'tar.gz' );
+		$reader->read( $this->archive_path );
+		try {
+			$this->assertSame( 'original', $reader->get_from_name( 'first.txt' ) );
+			$this->assertSame( 'replayed contents', $reader->get_from_name( 'second.txt' ) );
+		} finally { $reader->close(); }
+	}
+
+	public static function checkpoint_tail_cases() {
+		return array( 'partial gzip tail' => array( 'partial' ), 'closed before state save' => array( 'closed' ) );
+	}
+
+	public function test_native_gzip_without_checkpoint_restarts_an_existing_archive() {
+		$this->archive_path .= '.gz';
+		file_put_contents( $this->archive_path, gzencode( 'old incomplete archive' ) );
+		$a = new Tar_Archiver( MainWP_Backup::get(), 'tar.gz' );
+		$a->set_gzip_checkpoint( array() );
+		$a->prepare_append( $this->archive_path );
+		$add = new ReflectionMethod( Tar_Archiver::class, 'add_file_from_string' );
+		$add->setAccessible( true );
+		$add->invoke( $a, 'new.txt', 'rebuilt' );
+		$a->close();
+		$this->assertSame( 1, $a->get_gzip_checkpoint()['tar_position'] );
+		$decoded = gzdecode( file_get_contents( $this->archive_path ) );
+		$this->assertStringNotContainsString( 'old incomplete archive', $decoded );
+		$this->assertSame( 'new.txt', rtrim( substr( $decoded, 0, 100 ), "\0" ) );
+	}
+
+	public function test_native_gzip_completion_still_rejects_a_damaged_committed_prefix() {
+		$this->archive_path .= '.gz';
+		$backup = new class( $this->fixture_dir ) {
+			private $root;
+			public function __construct( $root ) { $this->root = $root; }
+			public function glob_backup_nodes( $root ) { return array( $this->root ); }
+			public function get_or_create_db_dump_files( $prefix, $archiver ) { return array(); }
+			public function db_dump_prefix( $directory ) { return $directory . '/unused'; }
+			public function is_native_task() { return false; }
+			public function heartbeat() {}
+		};
+		$a = new Tar_Archiver( $backup, 'tar.gz' );
+		$a->set_gzip_checkpoint( array() );
+		$a->create( $this->archive_path );
+		$add = new ReflectionMethod( Tar_Archiver::class, 'add_file_from_string' );
+		$add->setAccessible( true );
+		$add->invoke( $a, 'captured.txt', 'captured contents' );
+		$a->close();
+		$checkpoint = $a->get_gzip_checkpoint();
+		$bytes = file_get_contents( $this->archive_path );
+		$bytes[ strlen( $bytes ) - 8 ] = chr( ord( $bytes[ strlen( $bytes ) - 8 ] ) ^ 1 );
+		file_put_contents( $this->archive_path, $bytes );
+		$b = new Tar_Archiver( $backup, 'tar.gz' );
+		$b->set_gzip_checkpoint( $checkpoint );
+		try {
+			$b->create_full_backup( $this->archive_path, array(), false, true, false, false, true );
+			$this->fail( 'A damaged committed prefix must not become a completed backup.' );
+		} catch ( \MainWP\Child\MainWP_Exception $error ) {
+			$this->assertSame( \MainWP\Child\MainWP_Backup_Error::ERR_FILE_CORRUPT, $error->get_message_error_code() );
+		} finally {
+			if ( file_exists( $this->archive_path . '.log' ) ) { unlink( $this->archive_path . '.log' ); }
+		}
+	}
+
+	public function test_native_gzip_keeps_whitespace_filename_twins_across_slices() {
+		$this->archive_path .= '.gz';
+		$add = new ReflectionMethod( Tar_Archiver::class, 'add_file_from_string' );
+		$add->setAccessible( true );
+		$a = new Tar_Archiver( MainWP_Backup::get(), 'tar.gz' );
+		$a->set_gzip_checkpoint( array() );
+		$a->create( $this->archive_path );
+		$add->invoke( $a, 'photo.jpg', 'first' );
+		$add->invoke( $a, 'photo.jpg ', 'second' );
+		$a->close();
+		$this->assertSame( 2, $a->get_gzip_checkpoint()['tar_position'] );
+		$b = new Tar_Archiver( MainWP_Backup::get(), 'tar.gz' );
+		$b->set_gzip_checkpoint( $a->get_gzip_checkpoint() );
+		$b->prepare_append( $this->archive_path );
+		$add->invoke( $b, 'photo.jpg', 'must not replace' );
+		$add->invoke( $b, 'photo.jpg ', 'must not replace either' );
+		$b->close();
+		$this->assertSame( 2, $b->get_gzip_checkpoint()['tar_position'] );
+		$handle = gzopen( $this->archive_path, 'rb' );
+		$bytes = stream_get_contents( $handle );
+		gzclose( $handle );
+		$this->assertSame( 'photo.jpg', rtrim( substr( $bytes, 0, 100 ), "\0" ) );
+		$this->assertSame( 'photo.jpg ', rtrim( substr( $bytes, 1024, 100 ), "\0" ) );
+		$this->assertSame( 'second', substr( $bytes, 1536, 6 ) );
+	}
+
+	public function test_native_gzip_keeps_prepared_dump_until_completion_state_is_saved() {
+		$this->archive_path .= '.gz';
+		$dump = $this->fixture_dir . '/prepared.sql';
+		file_put_contents( $dump, 'SELECT 1;' );
+		$backup = new class( $dump ) {
+			private $dump;
+			public function __construct( $dump ) { $this->dump = $dump; }
+			public function glob_backup_nodes( $root ) { return array(); }
+			public function get_or_create_db_dump_files( $prefix, $archiver ) { return array( $this->dump ); }
+			public function db_dump_prefix( $directory ) { return $directory . '/unused'; }
+			public function is_native_task() { return false; }
+			public function heartbeat() {}
+		};
+		try {
+			for ( $i = 0; $i < 2; ++$i ) {
+				$a = new Tar_Archiver( $backup, 'tar.gz' );
+				$a->set_gzip_checkpoint( array() );
+				$this->assertTrue( $a->create_full_backup( $this->archive_path, array(), false, true, false, false, true ) );
+				$this->assertFileExists( $dump, 'A lost archive_done save must still be able to replay its prepared dump.' );
+			}
+		} finally {
+			if ( file_exists( $this->archive_path . '.log' ) ) { unlink( $this->archive_path . '.log' ); }
+		}
+	}
+
+	/** @dataProvider captured_gzip_writer_cases */
+	public function test_captured_gzip_entries_renew_liveness_without_new_progress( $writer ) {
+		$this->archive_path .= '.gz';
+		$add = new ReflectionMethod( Tar_Archiver::class, 'add_file_from_string' );
+		$add->setAccessible( true );
+		$a = new Tar_Archiver( MainWP_Backup::get(), 'tar.gz' );
+		$a->set_gzip_checkpoint( array() );
+		$a->create( $this->archive_path );
+		$add->invoke( $a, 'captured', 'saved contents' );
+		$a->close();
+		$b = new Tar_Archiver( MainWP_Backup::get(), 'tar.gz' );
+		$b->set_gzip_checkpoint( $a->get_gzip_checkpoint() );
+		$b->prepare_append( $this->archive_path );
+		$calls = 0;
+		$b->set_progress_callback( function () use ( &$calls ) { ++$calls; } );
+		$b->set_budget_deadline( time() - 1 );
+		$method = new ReflectionMethod( Tar_Archiver::class, $writer );
+		$method->setAccessible( true );
+		try {
+			$args = 'add_file' === $writer ? array( 'missing-source', 'captured' ) : ( 'add_empty_directory' === $writer ? array( 'captured', 0, 0, 0, 0 ) : array( 'captured', 'must not replace' ) );
+			$this->assertTrue( $method->invokeArgs( $b, $args ) );
+			$this->assertSame( 1, $calls, 'A captured entry must still run the throttled lease callback.' );
+			$progress = new ReflectionProperty( Tar_Archiver::class, 'budgetProgress' );
+			$progress->setAccessible( true );
+			$this->assertFalse( $progress->getValue( $b ), 'Liveness must not count a captured entry as new work.' );
+			$this->assertSame( 1, $b->get_gzip_checkpoint()['tar_position'] );
+		} finally { $b->close(); }
+	}
+
+	public static function captured_gzip_writer_cases() {
+		return array( 'file' => array( 'add_file' ), 'directory' => array( 'add_empty_directory' ), 'generated string' => array( 'add_file_from_string' ) );
+	}
+
 	/**
 	 * Clearing the deadline (null) restores unbounded traversal.
 	 */

@@ -846,6 +846,8 @@ class MainWP_Child_Backup_Task_Runner { // phpcs:ignore Generic.Classes.OpeningB
         try {
             $params = isset( $sub_state['params'] ) && is_array( $sub_state['params'] ) ? $sub_state['params'] : array();
 
+            $gzip_checkpoint = '.tar.gz' === $this->resolve_archive_extension( $params['ext'] ?? 'zip' );
+
             if ( empty( $sub_state['archive_done'] ) ) {
                 if ( empty( $sub_state['archive_file'] ) ) {
                     $name      = isset( $params['file'] ) && '' !== $params['file'] ? $params['file'] . '-' : '';
@@ -858,6 +860,9 @@ class MainWP_Child_Backup_Task_Runner { // phpcs:ignore Generic.Classes.OpeningB
                 // Persist the archive name before any engine work, so a killed
                 // slice resumes the same file instead of starting a second one.
                 $sub_state['archive_started'] = true;
+                if ( $gzip_checkpoint && ! isset( $sub_state['gzip_checkpoint'] ) ) {
+                    $sub_state['gzip_checkpoint'] = array();
+                }
 
                 $result = $this->checkpoint_sub_state( $task, $version, $sub_state, $backup_dir, false );
                 if ( $result['abandon'] ) {
@@ -872,6 +877,7 @@ class MainWP_Child_Backup_Task_Runner { // phpcs:ignore Generic.Classes.OpeningB
                 }
                 // A newly readable failed source would break tar's match against the next archived entry.
                 $backup->set_failed_add_skips( $append ? ( $sub_state['failed_add_paths'] ?? array() ) : array() );
+                $backup->set_gzip_checkpoint( $gzip_checkpoint ? $sub_state['gzip_checkpoint'] : null );
                 try {
                     $res = $this->run_file_archiver(
                         $params,
@@ -888,6 +894,10 @@ class MainWP_Child_Backup_Task_Runner { // phpcs:ignore Generic.Classes.OpeningB
                     unset( $e );
                     $archive_yielded = true;
                 } finally {
+                    if ( $gzip_checkpoint && null !== $backup->get_gzip_checkpoint() ) {
+                        $sub_state['gzip_checkpoint'] = $backup->get_gzip_checkpoint();
+                    }
+                    $backup->set_gzip_checkpoint( null );
                     $backup->set_failed_add_skips( array() );
                     $fresh_failures = $backup->get_failed_add_paths();
                     $root           = $this->site_root();
@@ -920,17 +930,28 @@ class MainWP_Child_Backup_Task_Runner { // phpcs:ignore Generic.Classes.OpeningB
                     'file' => $res['file'],
                     'size' => $archive_size,
                 );
-                unset( $sub_state['db_files'] );
+                if ( ! $gzip_checkpoint ) {
+                    unset( $sub_state['db_files'] );
+                }
 
                 // Persist archive_done before the manifest walk so a walk that
                 // yields never re-enters the archiver - a zip would delete and
                 // rebuild the finished archive on re-entry.
                 $sub_state['archive_done'] = true;
-                $result                    = $this->checkpoint_sub_state( $task, $version, $sub_state, $backup_dir, false );
+                unset( $sub_state['gzip_checkpoint'] );
+                $result = $this->checkpoint_sub_state( $task, $version, $sub_state, $backup_dir, false );
                 if ( $result['abandon'] ) {
                     return $result;
                 }
                 $version = $result['version'];
+            }
+
+            if ( $gzip_checkpoint && ! empty( $sub_state['db_files'] ) ) {
+                // Keep dumps replayable until archive_done has reached the task row.
+                foreach ( $sub_state['db_files'] as $db_file ) {
+                    wp_delete_file( rtrim( $backup_dir, '/' ) . '/' . basename( $db_file ) );
+                }
+                unset( $sub_state['db_files'] );
             }
 
             if ( ! empty( $params['emit_manifest'] ) && empty( $sub_state['walk_done'] ) ) {
@@ -2066,6 +2087,17 @@ class MainWP_Child_Backup_Task_Runner { // phpcs:ignore Generic.Classes.OpeningB
         $new_version = $spine->checkpoint( $task->task_id, $version, array( 'sub_state' => $serialized ) );
         if ( false === $new_version ) {
             return $this->slice_result( $version, true, true );
+        }
+
+        if ( isset( $sub_state['gzip_checkpoint'] ) ) {
+            // The CAS now references this version. Never remove a successor's cursor.
+            $prefix  = 'task_substate-' . sanitize_file_name( $task->task_id ) . '-v';
+            $pattern = '/^' . preg_quote( $prefix, '/' ) . '(\d+)\.json$/';
+            foreach ( (array) glob( rtrim( $backup_dir, '/' ) . '/' . $prefix . '*.json' ) as $file ) {
+                if ( preg_match( $pattern, basename( $file ), $match ) && (int) $match[1] < $version ) {
+                    wp_delete_file( $file );
+                }
+            }
         }
 
         // Real progress just landed - slide the wall-clock horizon forward so a

@@ -293,6 +293,34 @@ class MainWP_Backup {
     }
 
     /**
+     * Native gzip run-state checkpoint.
+     *
+     * @var array|null
+     */
+    private $gzip_checkpoint = null;
+
+    /**
+     * Supply native gzip state; null leaves legacy callers unchanged.
+     *
+     * @param array|null $checkpoint Committed member boundary and entry position.
+     */
+    public function set_gzip_checkpoint( $checkpoint ) {
+        $this->gzip_checkpoint = $checkpoint;
+    }
+
+    /**
+     * Return the last closed native gzip member.
+     *
+     * @return array|null
+     */
+    public function get_gzip_checkpoint() {
+        if ( null === $this->gzip_checkpoint ) {
+            return null;
+        }
+        return $this->archiver instanceof Tar_Archiver ? $this->archiver->get_gzip_checkpoint() : $this->gzip_checkpoint;
+    }
+
+    /**
      * Set the slice deadline forwarded to the archiver.
      *
      * @param int|null $deadline Unix timestamp, or null for unbounded.
@@ -443,7 +471,10 @@ class MainWP_Backup {
             $ext              = '.zip';
         } else {
             $this->archiver = new Tar_Archiver( $this, $ext, $pid );
-            $ext            = $this->archiver->get_extension();
+            if ( $this->native_task && null !== $this->gzip_checkpoint ) {
+                $this->archiver->set_gzip_checkpoint( $this->gzip_checkpoint );
+            }
+            $ext = $this->archiver->get_extension();
             if ( null !== $this->slice_deadline ) {
                 $this->archiver->set_budget_deadline( $this->slice_deadline );
             }

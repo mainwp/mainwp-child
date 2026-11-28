@@ -698,6 +698,172 @@ class BackupTaskRunnerTest extends WP_UnitTestCase {
 		parent::tear_down();
 	}
 
+	/** @dataProvider gzip_checkpoint_save_cases */
+	public function test_gzip_checkpoint_is_saved_after_close_and_replays_a_partial_tail( $lose_save ) {
+		$spine = MainWP_Child_Backup_Task::instance();
+		$id = $this->runner->create_task_for_params( 'files', array( 'ext' => 'tar.gz' ) );
+		$invocations = 0;
+		$path = null;
+		$closed_unsaved = false;
+		$this->runner->stubs['run_file_archiver'] = function ( $params, $name ) use ( &$invocations, &$path, &$closed_unsaved, $lose_save, $id, $spine ) {
+			++$invocations;
+			$path = $this->backup_dir . '/' . $name;
+			$backup = MainWP_Backup::get();
+			$input = new ReflectionProperty( MainWP_Backup::class, 'gzip_checkpoint' );
+			$input->setAccessible( true );
+			$checkpoint = $input->getValue( $backup );
+			$a = new \MainWP\Child\Tar_Archiver( null, 'tar.gz' );
+			$a->set_gzip_checkpoint( $checkpoint );
+			$a->prepare_append( $path );
+			if ( $invocations >= 2 ) {
+				$this->assertSame( $checkpoint['offset'], filesize( $path ), 'Resume must discard the uncommitted tail before writing.' );
+				$this->assertSame( 1, $checkpoint['tar_position'] );
+			}
+			$add = new ReflectionMethod( $a, 'add_file_from_string' );
+			$add->setAccessible( true );
+			$entry = min( $invocations, 2 );
+			$add->invoke( $a, 'file-' . $entry . '.txt', 'contents-' . $entry );
+			$before = $spine->read_sub_state( $spine->get_task( $id ), $this->backup_dir );
+			$this->assertSame( $checkpoint, $before['gzip_checkpoint'], 'Writing must not publish the next entry position before close.' );
+			$a->close();
+			$engine = new ReflectionProperty( MainWP_Backup::class, 'archiver' );
+			$engine->setAccessible( true );
+			$engine->setValue( $backup, $a );
+			if ( 1 === $invocations || ( $lose_save && 2 === $invocations ) ) {
+				$closed_unsaved = 2 === $invocations;
+				throw new MainWP_Backup_Budget_Exception( 'yield' );
+			}
+			return array( 'file' => $name, 'filesize' => filesize( $path ) );
+		};
+		$task = $this->advance( $id );
+		$this->assertSame( 'archiving_files', $task->phase );
+		$first = $spine->read_sub_state( $task, $this->backup_dir );
+		$this->assertSame( 1, $first['gzip_checkpoint']['tar_position'] );
+		$this->assertSame( filesize( $path ), $first['gzip_checkpoint']['offset'] );
+		file_put_contents( $path, substr( gzencode( 'torn second member' ), 0, -8 ), FILE_APPEND );
+		clearstatcache( true, $path );
+		$reject_save = function ( $query ) use ( &$closed_unsaved, $spine ) {
+			if ( $closed_unsaved && 0 === strpos( $query, 'UPDATE ' . $spine->get_table_name() . ' SET' ) && false !== strpos( $query, 'sub_state =' ) ) {
+				return $query . ' AND version = -1';
+			}
+			return $query;
+		};
+		if ( $lose_save ) { add_filter( 'query', $reject_save ); }
+		try { $task = $this->advance( $id ); }
+		finally { remove_filter( 'query', $reject_save ); }
+		if ( $lose_save ) {
+			$this->assertSame( $first['gzip_checkpoint'], $spine->read_sub_state( $task, $this->backup_dir )['gzip_checkpoint'] );
+			global $wpdb;
+			$wpdb->query( $wpdb->prepare( 'UPDATE ' . $spine->get_table_name() . ' SET lease_expires_at = DATE_SUB(NOW(), INTERVAL 1 SECOND) WHERE task_id = %s', $id ) );
+			$task = $this->advance( $id );
+		}
+		$this->assertSame( 'completed', $task->phase );
+		$this->assertSame( $lose_save ? 3 : 2, $invocations );
+		$reader = new \MainWP\Child\Tar_Archiver( null, 'tar.gz' );
+		$reader->read( $path );
+		try {
+			$this->assertSame( 'contents-1', $reader->get_from_name( 'file-1.txt' ) );
+			$this->assertSame( 'contents-2', $reader->get_from_name( 'file-2.txt' ) );
+		} finally { $reader->close(); }
+	}
+
+	public static function gzip_checkpoint_save_cases() {
+		return array( 'normal state save' => array( false ), 'closed member but lost CAS save' => array( true ) );
+	}
+
+	public function test_gzip_checkpoints_keep_only_the_committed_sidecar() {
+		$spine = MainWP_Child_Backup_Task::instance();
+		$id = $this->create_task( 'files' );
+		$task = $spine->get_task( $id );
+		$checkpoint = new ReflectionMethod( MainWP_Child_Backup_Task_Runner::class, 'checkpoint_sub_state' );
+		$checkpoint->setAccessible( true );
+		$state = array( 'gzip_checkpoint' => array( 'offset' => 20, 'tar_position' => 1000, 'entries' => array_fill( 0, 1000, str_repeat( '61', 60 ) ) ) );
+		for ( $i = 0; $i < 4; ++$i ) {
+			$result = $checkpoint->invoke( $this->runner, $task, (int) $task->version, $state, $this->backup_dir, true );
+			$this->assertFalse( $result['abandon'] );
+			$task = $spine->get_task( $id );
+			$this->assertSame( $state['gzip_checkpoint'], $spine->read_sub_state( $task, $this->backup_dir )['gzip_checkpoint'] );
+			$this->assertCount( 1, glob( $this->backup_dir . '/task_substate-' . $id . '-v*.json' ) );
+		}
+	}
+
+	public function test_gzip_cursor_pruning_preserves_a_newer_writer_and_failed_cas_state() {
+		$spine = MainWP_Child_Backup_Task::instance();
+		$id = $this->create_task( 'files' );
+		$task = $spine->get_task( $id );
+		$checkpoint = new ReflectionMethod( MainWP_Child_Backup_Task_Runner::class, 'checkpoint_sub_state' );
+		$checkpoint->setAccessible( true );
+		$state = array( 'gzip_checkpoint' => array( 'offset' => 20, 'tar_position' => 1000, 'entries' => array_fill( 0, 1000, str_repeat( '61', 60 ) ) ) );
+		$checkpoint->invoke( $this->runner, $task, 0, $state, $this->backup_dir, true );
+		$current = $spine->get_task( $id );
+		$future = $this->backup_dir . '/task_substate-' . $id . '-v999999.json';
+		file_put_contents( $future, 'newer writer' );
+		$state['gzip_checkpoint']['offset'] = 40;
+		$reject_save = function ( $query ) use ( $spine ) {
+			return 0 === strpos( $query, 'UPDATE ' . $spine->get_table_name() . ' SET' ) && false !== strpos( $query, 'sub_state =' ) ? $query . ' AND version = -1' : $query;
+		};
+		add_filter( 'query', $reject_save );
+		try { $rejected = $checkpoint->invoke( $this->runner, $current, (int) $current->version, $state, $this->backup_dir, true ); }
+		finally { remove_filter( 'query', $reject_save ); }
+		$this->assertTrue( $rejected['abandon'] );
+		$this->assertFileExists( $future );
+		$this->assertSame( 20, $spine->read_sub_state( $current, $this->backup_dir )['gzip_checkpoint']['offset'], 'A failed CAS cannot replace the committed cursor.' );
+		$accepted = $checkpoint->invoke( $this->runner, $current, (int) $current->version, $state, $this->backup_dir, true );
+		$this->assertFalse( $accepted['abandon'] );
+		$this->assertFileExists( $future );
+		$this->assertSame( 40, $spine->read_sub_state( $spine->get_task( $id ), $this->backup_dir )['gzip_checkpoint']['offset'] );
+		$this->assertCount( 2, glob( $this->backup_dir . '/task_substate-' . $id . '-v*.json' ) );
+	}
+
+	public function test_gzip_completion_keeps_dump_when_state_save_is_lost() {
+		$spine = MainWP_Child_Backup_Task::instance();
+		$dump = $this->backup_dir . '/prepared.sql';
+		file_put_contents( $dump, 'SELECT 1;' );
+		$this->runner->stubs['dump_tier1'] = array( $dump );
+		$id = $this->runner->create_task_for_params( 'full', array( 'ext' => 'tar.gz' ) );
+		$archiver = new ReflectionProperty( MainWP_Backup::class, 'archiver' );
+		$archiver->setAccessible( true );
+		$archiver->setValue( MainWP_Backup::get(), null );
+		$this->runner->stubs['run_file_archiver'] = function () use ( $dump ) {
+			$this->assertFileExists( $dump );
+			return array( 'file' => 'backup-artifact.tar', 'filesize' => 2048 );
+		};
+		$reject_completion = function ( $query ) use ( $spine, $dump ) {
+			if ( 0 === strpos( $query, 'UPDATE ' . $spine->get_table_name() . ' SET' ) && false !== strpos( $query, 'archive_done' ) ) {
+				$this->assertFileExists( $dump, 'Prepared bytes must survive until archive_done is committed.' );
+				return $query . ' AND version = -1';
+			}
+			return $query;
+		};
+		add_filter( 'query', $reject_completion );
+		try { $task = $this->advance( $id ); }
+		finally { remove_filter( 'query', $reject_completion ); }
+		$this->assertSame( 'archiving_files', $task->phase );
+		$this->assertFileExists( $dump );
+		$state = $spine->read_sub_state( $task, $this->backup_dir );
+		$this->assertArrayNotHasKey( 'archive_done', $state );
+		$this->assertContains( $dump, $state['db_files'] );
+		global $wpdb;
+		$wpdb->query( $wpdb->prepare( 'UPDATE ' . $spine->get_table_name() . ' SET lease_expires_at = DATE_SUB(NOW(), INTERVAL 1 SECOND) WHERE task_id = %s', $id ) );
+		$task = $this->advance( $id );
+		$this->assertSame( 'completed', $task->phase );
+		$this->assertFileDoesNotExist( $dump );
+	}
+
+	public function test_gzip_checkpoint_stays_local_when_status_is_encoded() {
+		$spine = MainWP_Child_Backup_Task::instance();
+		$id = $this->create_task( 'files' );
+		$state = array( 'gzip_checkpoint' => array( 'offset' => 20, 'tar_position' => 1000, 'entries' => array_fill( 0, 1000, bin2hex( 'local/site/file.txt' ) ) ), 'progress' => array( 'archived_bytes' => 20 ) );
+		$serialized = $spine->write_sub_state( $id, $state, $this->backup_dir, 0 );
+		$this->assertNotFalse( $spine->checkpoint( $id, 0, array( 'phase' => 'archiving_files', 'sub_state' => $serialized ), false, $this->backup_dir ) );
+		$task = $spine->get_task( $id );
+		$payload = $spine->status_payload( $task, $this->backup_dir );
+		$this->assertArrayNotHasKey( 'gzip_checkpoint', $payload['sub_state'] );
+		$this->assertStringNotContainsString( 'gzip_checkpoint', wp_json_encode( $payload ) );
+		$this->assertSame( $state['gzip_checkpoint'], $spine->read_sub_state( $task, $this->backup_dir )['gzip_checkpoint'], 'Projection must not remove the local resume cursor.' );
+		$this->assertSame( $state['progress'], $payload['sub_state']['progress'] );
+	}
+
 	public function test_runner_slice_budget_is_40_and_callable_limits_derive_from_it() {
 		$this->assertSame( 40, MainWP_Child_Backup_Task_Runner::SLICE_BUDGET_SECONDS );
 		$this->assertSame( 90, MainWP_Child_Backup_Task::SLICE_BUDGET_SECONDS );
