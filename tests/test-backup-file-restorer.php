@@ -2736,16 +2736,25 @@ class BackupFileRestorerTest extends WP_UnitTestCase {
 
 		$gz = $tar . '.gz';
 
+		file_put_contents( $this->extract_to . '/a.txt', 'existing contents' );
+		file_put_contents( $this->dir . '/unrelated.tmp', 'keep' );
+		$archive_hash = hash_file( 'sha256', $gz );
+
 		// A deadline already in the past forces the decompression loop to refuse
 		// on its first iteration, standing in for a stream too large to finish.
 		$result = $this->restorer->restore_slice( array(), $this->config( array( $gz ) ), microtime( true ) - 1 );
 
 		$this->assertFalse( $result['done'] );
 		$this->assertSame( MainWP_Backup_Error::ERR_RESTORE_EXTRACT, $result['error_code'] );
-		$this->assertStringContainsString( 'uncompressed .tar', $result['error'] );
+		$this->assertStringContainsString( 'Restore from a plain Tar backup.', $result['error'] );
+		$this->assertStringContainsString( 'go to Backups, edit the backup task, and set Archive type to Tar', $result['error'] );
 		$plain = $this->dir . '/big-' . substr( sha1( basename( $gz ) ), 0, 12 ) . '.plain.tar';
 		$this->assertFileDoesNotExist( $plain );
 		$this->assertSame( array(), glob( $plain . '*.tmp' ), 'The partial decompression is discarded.' );
+		$this->assertSame( 'existing contents', file_get_contents( $this->extract_to . '/a.txt' ) );
+		$this->assertSame( 'keep', file_get_contents( $this->dir . '/unrelated.tmp' ) );
+		$this->assertSame( $archive_hash, hash_file( 'sha256', $gz ) );
+		$this->assertSame( 0, $result['cursor']['entry_index'] );
 	}
 
 	/**
@@ -2794,7 +2803,22 @@ class BackupFileRestorerTest extends WP_UnitTestCase {
 
 		$this->assertFalse( $result['done'] );
 		$this->assertSame( MainWP_Backup_Error::ERR_RESTORE_EXTRACT, $result['error_code'] );
-		$this->assertStringContainsString( 'uncompressed .tar', $result['error'] );
+		$this->assertStringContainsString( 'Restore from a plain Tar backup.', $result['error'] );
+		$this->assertStringContainsString( 'go to Backups, edit the backup task, and set Archive type to Tar', $result['error'] );
+	}
+
+	/** A bzip2 preparation timeout shares the gzip guidance without extracting entries. */
+	public function test_tar_bz2_timeout_guidance_without_writes() {
+		$part = $this->dir . '/only.tar.bz2';
+		file_put_contents( $part, 'timeout fixture' );
+		$result = ( new TimeoutDecompressRestorer() )->restore_slice( array(), $this->config( array( $part ) ), microtime( true ) + 3600 );
+
+		$this->assertSame( MainWP_Backup_Error::ERR_RESTORE_EXTRACT, $result['error_code'] );
+		$this->assertStringContainsString( 'within the time limit on this host', $result['error'] );
+		$this->assertStringContainsString( 'Restore from a plain Tar backup.', $result['error'] );
+		$this->assertSame( $result['error'], esc_html( $result['error'] ), 'The Dashboard displays the stored escaped message as plain text.' );
+		$this->assertSame( array( '.', '..' ), scandir( $this->extract_to ) );
+		$this->assertSame( 'timeout fixture', file_get_contents( $part ) );
 	}
 
 	/**

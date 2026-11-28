@@ -338,7 +338,7 @@ class MainWP_Child_Backup_File_Restorer { // phpcs:ignore Generic.Classes.Openin
                 return $this->result(
                     false,
                     $cursor,
-                    'The compressed archive ' . basename( $part ) . ' is too large to decompress within one restore slice on this host. Restore on a host with a higher PHP time limit, or re-create the backup in the uncompressed .tar format.',
+                    'The compressed archive ' . basename( $part ) . ' is too large to decompress within the time limit on this host. Restore from a plain Tar backup. For future backups, go to Backups, edit the backup task, and set Archive type to Tar.',
                     MainWP_Backup_Error::ERR_RESTORE_EXTRACT
                 );
             }
