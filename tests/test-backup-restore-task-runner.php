@@ -16,6 +16,7 @@ use MainWP\Child\MainWP_Child_Restore_Task_Runner;
 use MainWP\Child\MainWP_Exception;
 
 require_once __DIR__ . '/test-backup-unreadable-dirs.php';
+require_once __DIR__ . '/test-backup-archive-verifier-native.php';
 
 class Restore_Cancel_Response extends RuntimeException {
 	public $payload;
@@ -7145,6 +7146,252 @@ class BackupRestoreTaskRunnerTest extends WP_UnitTestCase {
 	 * cancel code and runs the same cleanup as a failure: tmp tables
 	 * dropped, maintenance lifted, scratch removed, old tables kept.
 	 */
+	public function test_old_php_gzip_hashes_start_in_separate_slices() {
+		\MainWP\Child\ArchiveVerifierCapabilityProbe::$older_runtime = true;
+		try {
+			$artifacts = array();
+			foreach ( array( 'first.tar.gz', 'second.tar.gz' ) as $name ) {
+				$path = $this->dir . '/' . $name;
+				$plain = $this->dir . '/' . substr( $name, 0, -3 );
+				$contents = random_bytes( 131072 );
+				$tar = new PharData( $plain );
+				$tar->addFromString( 'unapplied/probe.txt', $contents );
+				unset( $tar );
+				file_put_contents( $path, gzencode( file_get_contents( $plain ) ) );
+				$artifacts[] = array( 'role' => 'full', 'file' => $name, 'size' => filesize( $path ), 'sha256' => hash_file( 'sha256', $path ), 'adopt_only' => false );
+			}
+			$id = $this->make_task( 'files', $artifacts );
+			$task = $this->runner->advance_one_slice( $this->spine->get_task( $id ), MainWP_Child_Backup_Task_Runner::LEASE_OWNER_DASHBOARD );
+			$this->assertSame( MainWP_Child_Backup_Task::PHASE_VERIFYING_ARTIFACTS, $task->phase );
+			$state = $this->spine->read_sub_state( $task, $this->dir );
+			$this->assertSame( array(), $state['artifact_verification'], 'Entering verification must yield before using the native attempt.' );
+			$task = $this->runner->advance_one_slice( $task, MainWP_Child_Backup_Task_Runner::LEASE_OWNER_DASHBOARD );
+			$state = $this->spine->read_sub_state( $task, $this->dir );
+			$this->assertSame( MainWP_Child_Backup_Task::PHASE_VERIFYING_ARTIFACTS, $task->phase );
+			$this->assertTrue( $state['artifact_verification']['first.tar.gz']['done'] );
+			$this->assertArrayNotHasKey( 'second.tar.gz', $state['artifact_verification'], 'The next artifact must keep its native attempt for a fresh slice.' );
+			$first = $state['artifact_verification']['first.tar.gz'];
+			$task = $this->runner->advance_one_slice( $task, MainWP_Child_Backup_Task_Runner::LEASE_OWNER_DASHBOARD );
+			$state = $this->spine->read_sub_state( $task, $this->dir );
+			$this->assertSame( $first, $state['artifact_verification']['first.tar.gz'], 'Completed receipts must not cause an endless yield.' );
+			$this->assertTrue( $state['artifact_verification']['second.tar.gz']['done'] );
+			$this->assertSame( $artifacts[1]['sha256'], $state['artifact_verification']['second.tar.gz']['digest'] );
+			$this->assertDirectoryDoesNotExist( $this->site . '/unapplied' );
+			$task = $this->runner->advance_one_slice( $task, MainWP_Child_Backup_Task_Runner::LEASE_OWNER_DASHBOARD );
+			$this->assertNotSame( MainWP_Child_Backup_Task::PHASE_VERIFYING_ARTIFACTS, $task->phase );
+			$this->assertNotSame( MainWP_Child_Backup_Task::PHASE_FAILED, $task->phase );
+		} finally {
+			\MainWP\Child\ArchiveVerifierCapabilityProbe::$older_runtime = false;
+		}
+	}
+
+	/** @dataProvider mixed_artifact_prefix_cases */
+	public function test_full_restore_mixed_artifacts_do_not_repeat_a_slow_verified_prefix( $tamper_prefix ) {
+		$files = $this->make_part_artifact();
+		$this->make_db_artifact();
+		$zip = new ZipArchive();
+		$zip->open( $this->dir . '/db.zip' );
+		$sql = $zip->getFromName( 'dbBackup-src_items.sql.php' );
+		$zip->close();
+		$tar = new PharData( $this->dir . '/mixed-db.tar' );
+		$tar->addFromString( 'dbBackup-src_items.sql.php', $sql );
+		unset( $tar );
+		$path = $this->dir . '/mixed-db.tar.gz';
+		file_put_contents( $path, gzencode( file_get_contents( $this->dir . '/mixed-db.tar' ) ) );
+		$db = array( 'role' => 'db', 'file' => basename( $path ), 'size' => filesize( $path ), 'sha256' => hash_file( 'sha256', $path ), 'adopt_only' => false );
+		$id = $this->make_task( 'full', array( $files, $db ), array( 'has_foreign_keys' => false ) );
+		$this->runner->pause_before_phase = MainWP_Child_Backup_Task::PHASE_VERIFYING_ARTIFACTS;
+		$task = $this->runner->advance_one_slice( $this->spine->get_task( $id ), MainWP_Child_Backup_Task_Runner::LEASE_OWNER_DASHBOARD );
+		$this->assertSame( MainWP_Child_Backup_Task::PHASE_VERIFYING_ARTIFACTS, $task->phase );
+		$this->runner->test_slice_budget = 2;
+		\MainWP\Child\VerificationPrefixIoProbe::$calls = 0;
+		\MainWP\Child\VerificationPrefixIoProbe::$slow = true;
+		$observed = array();
+		try {
+			for ( $slice = 0; $slice < 4 && MainWP_Child_Backup_Task::PHASE_VERIFYING_ARTIFACTS === $task->phase; ++$slice ) {
+				$task = $this->runner->advance_one_slice( $task, MainWP_Child_Backup_Task_Runner::LEASE_OWNER_DASHBOARD );
+				$state = $this->spine->read_sub_state( $task, $this->dir );
+				$observed[] = array( 'phase' => $task->phase, 'gzip_offset' => $state['artifact_verification']['mixed-db.tar.gz']['offset'] ?? null, 'prefix_hashes' => \MainWP\Child\VerificationPrefixIoProbe::$calls );
+				if ( $tamper_prefix && 0 === $slice ) {
+					file_put_contents( $this->runner->scratch_dir( $id, $this->dir ) . 'part001.zip', 'changed after its verification receipt' );
+				}
+			}
+		} finally {
+			\MainWP\Child\VerificationPrefixIoProbe::$slow = false;
+		}
+		if ( $tamper_prefix ) {
+			$this->assertSame( MainWP_Child_Backup_Task::PHASE_FAILED, $task->phase, wp_json_encode( $observed ) );
+			$this->assertFileDoesNotExist( $this->site . '/wp-content/uploads/restored.txt' );
+			return;
+		}
+		$this->assertNotSame( MainWP_Child_Backup_Task::PHASE_VERIFYING_ARTIFACTS, $task->phase, wp_json_encode( $observed ) );
+		$this->assertSame( 1, \MainWP\Child\VerificationPrefixIoProbe::$calls, 'A completed prefix must not be hashed on every slice.' );
+		$task = $this->drive( $id );
+		$this->assertSame( MainWP_Child_Backup_Task::PHASE_COMPLETED, $task->phase );
+		$this->assertSame( 'restored-content', file_get_contents( $this->site . '/wp-content/uploads/restored.txt' ) );
+	}
+
+	public function mixed_artifact_prefix_cases() {
+		return array( 'unchanged prefix' => array( false ), 'changed prefix' => array( true ) );
+	}
+
+	public function test_old_php_fresh_verification_slice_still_rejects_changed_input() {
+		\MainWP\Child\ArchiveVerifierCapabilityProbe::$older_runtime = true;
+		try {
+			$path = $this->dir . '/changed.tar.gz';
+			file_put_contents( $path, gzencode( random_bytes( 131072 ) ) );
+			$artifact = array( 'role' => 'full', 'file' => basename( $path ), 'size' => filesize( $path ), 'sha256' => hash_file( 'sha256', $path ), 'adopt_only' => false );
+			$id = $this->make_task( 'files', array( $artifact ) );
+			$task = $this->runner->advance_one_slice( $this->spine->get_task( $id ), MainWP_Child_Backup_Task_Runner::LEASE_OWNER_DASHBOARD );
+			$this->assertSame( MainWP_Child_Backup_Task::PHASE_VERIFYING_ARTIFACTS, $task->phase );
+			file_put_contents( $this->runner->scratch_dir( $id, $this->dir ) . basename( $path ), 'changed after the phase yield' );
+			$task = $this->runner->advance_one_slice( $task, MainWP_Child_Backup_Task_Runner::LEASE_OWNER_DASHBOARD );
+			$this->assertSame( MainWP_Child_Backup_Task::PHASE_FAILED, $task->phase );
+			$this->assertDirectoryDoesNotExist( $this->site . '/unapplied' );
+		} finally {
+			\MainWP\Child\ArchiveVerifierCapabilityProbe::$older_runtime = false;
+		}
+	}
+
+	public function test_old_php_gzip_verification_phase_checkpoints_before_files_are_applied() {
+		\MainWP\Child\ArchiveVerifierCapabilityProbe::$older_runtime = true;
+		try {
+			$this->test_gzip_verification_phase_checkpoints_before_files_are_applied();
+		} finally {
+			\MainWP\Child\ArchiveVerifierCapabilityProbe::$older_runtime = false;
+		}
+	}
+
+	public function test_gzip_verification_phase_checkpoints_before_files_are_applied() {
+		$this->runner = new class extends Testable_Restore_Task_Runner {
+			protected function archive_verification_budget() { return 8192; }
+		};
+		$this->runner->test_backup_dir = $this->dir;
+		$this->runner->test_site_root = $this->site;
+		$this->runner->test_content_roots = array( $this->site . '/wp-content', $this->site . '/wp-content/uploads' );
+		$this->runner->fake_engine = new Fake_Restore_Engine();
+		$tar = new PharData( $this->dir . '/verify.tar' );
+		$tar->addFromString( 'wp-content/uploads/check.txt', random_bytes( 131072 ) );
+		unset( $tar );
+		$path = $this->dir . '/verify.tar.gz';
+		file_put_contents( $path, gzencode( file_get_contents( $this->dir . '/verify.tar' ) ) );
+		$artifact = array( 'role' => 'full', 'file' => 'verify.tar.gz', 'size' => filesize( $path ), 'sha256' => hash_file( 'sha256', $path ), 'adopt_only' => false );
+		$id = $this->make_task( 'files', array( $artifact ) );
+		$task = $this->runner->advance_one_slice( $this->spine->get_task( $id ), MainWP_Child_Backup_Task_Runner::LEASE_OWNER_DASHBOARD );
+		$this->assertSame( MainWP_Child_Backup_Task::PHASE_VERIFYING_ARTIFACTS, $task->phase, 'A bounded verifier must yield in the verification phase.' );
+		$state = $this->spine->read_sub_state( $task, $this->dir );
+		if ( ! method_exists( hash_init( 'sha256' ), '__serialize' ) || \MainWP\Child\ArchiveVerifierCapabilityProbe::$older_runtime ) {
+			$this->assertSame( array(), $state['artifact_verification'], 'The old runtime must start verification in a fresh slice.' );
+			$task = $this->runner->advance_one_slice( $task, MainWP_Child_Backup_Task_Runner::LEASE_OWNER_DASHBOARD );
+			$state = $this->spine->read_sub_state( $task, $this->dir );
+			$this->assertSame( 0, $state['artifact_verification']['verify.tar.gz']['offset'], 'The bounded native attempt must transition to the portable hash.' );
+			$this->assertTrue( $state['artifact_verification']['verify.tar.gz']['native_attempted'] );
+			$task = $this->runner->advance_one_slice( $task, MainWP_Child_Backup_Task_Runner::LEASE_OWNER_DASHBOARD );
+			$state = $this->spine->read_sub_state( $task, $this->dir );
+		}
+		$this->assertSame( 8192, $state['artifact_verification']['verify.tar.gz']['offset'] );
+		$this->assertFileDoesNotExist( $this->site . '/wp-content/uploads/check.txt' );
+		$this->assertArrayNotHasKey( 'file_restore', $state );
+		for ( $slice = 0; $slice < 40 && MainWP_Child_Backup_Task::PHASE_VERIFYING_ARTIFACTS === $task->phase; ++$slice ) {
+			$task = $this->runner->advance_one_slice( $task, MainWP_Child_Backup_Task_Runner::LEASE_OWNER_DASHBOARD );
+		}
+		$this->assertNotSame( MainWP_Child_Backup_Task::PHASE_FAILED, $task->phase );
+		$this->assertNotSame( MainWP_Child_Backup_Task::PHASE_VERIFYING_ARTIFACTS, $task->phase );
+		$payload = wp_json_encode( $this->spine->status_payload( $task ) );
+		$this->assertStringNotContainsString( 'artifact_verification', $payload );
+		$this->assertStringNotContainsString( 'archive_verification', $payload );
+	}
+
+	public function test_standalone_gzip_database_preparation_persists_its_cursor_without_callback() {
+		$this->make_db_artifact();
+		$zip = new ZipArchive();
+		$zip->open( $this->dir . '/db.zip' );
+		$sql = $zip->getFromName( 'dbBackup-src_items.sql.php' ) . "\n-- " . bin2hex( random_bytes( 65536 ) ) . "\n";
+		$zip->close();
+		$tar = new PharData( $this->dir . '/db.tar' );
+		$tar->addFromString( 'dbBackup-src_items.sql.php', $sql );
+		unset( $tar );
+		$part = $this->dir . '/db.tar.gz';
+		file_put_contents( $part, gzencode( file_get_contents( $this->dir . '/db.tar' ), 1 ) );
+		$artifact = array( 'role' => 'db', 'file' => 'db.tar.gz', 'size' => filesize( $part ), 'sha256' => hash_file( 'sha256', $part ), 'adopt_only' => false );
+		$task_id = $this->make_task( 'db', array( $artifact ), array( 'has_foreign_keys' => false ) );
+		$scratch = $this->runner->scratch_dir( $task_id, $this->dir );
+		copy( $part, $scratch . 'db.tar.gz' );
+		$method = new ReflectionMethod( MainWP_Child_Restore_Task_Runner::class, 'prepare_db_replay' );
+		$method->setAccessible( true );
+		$prepared = false;
+		$previous = 0;
+		for ( $slice = 0; $slice < 30; ++$slice ) {
+			$this->runner->test_file_restorer = new class extends \MainWP\Child\MainWP_Child_Backup_File_Restorer {
+				protected function gzip_preparation_budget() {
+					return 16384;
+				}
+			};
+			$task = $this->spine->get_task( $task_id );
+			$state = $this->spine->read_sub_state( $task, $this->dir );
+			$result = $method->invokeArgs( $this->runner, array( $task, &$state, $scratch, microtime( true ) + 10 ) );
+			if ( null === $result ) {
+				$this->assertTrue( $prepared, 'Database discovery must follow the prepared-TAR handoff.' );
+				$this->assertSame( array( $scratch . 'db/dbBackup-src_items.sql.php' ), $state['db_replay']['files'] );
+				$this->assertSame( 'src_', $state['db_replay']['source_prefix'] );
+				$this->assertSame( $sql, file_get_contents( $state['db_replay']['files'][0] ) );
+				$this->assertSame( array(), glob( $scratch . '*.tmp' ) );
+				$this->assertSame( array(), glob( $scratch . '*.plain.tar' ) );
+				return;
+			}
+			$this->assertTrue( $result );
+			$this->assertFileDoesNotExist( $scratch . 'db/dbBackup-src_items.sql.php' );
+			if ( isset( $state['db_extract']['tar_preparation'] ) ) {
+				$written = $state['db_extract']['tar_preparation']['written'];
+				$this->assertGreaterThan( $previous, $written );
+				$previous = $written;
+			} else {
+				$this->assertCount( 1, glob( $scratch . '*.plain.tar' ) );
+				$prepared = true;
+			}
+			$serialized = $this->spine->write_sub_state( $task_id, $state, $this->dir, $task->version );
+			$this->assertNotFalse( $this->spine->checkpoint( $task_id, $task->version, array( 'sub_state' => $serialized ) ) );
+		}
+		$this->fail( 'Standalone database preparation did not finish.' );
+	}
+
+	public function test_cancel_removes_checkpointed_gzip_preparation_and_preserves_other_scratch() {
+		$task_id = $this->make_task( 'db', array( $this->make_db_artifact() ) );
+		$scratch = $this->runner->scratch_dir( $task_id, $this->dir );
+		$tar = new PharData( $scratch . 'preparing.tar' );
+		$tar->addFromString( 'payload.txt', random_bytes( 131072 ) );
+		unset( $tar );
+		$part = $scratch . 'preparing.tar.gz';
+		file_put_contents( $part, gzencode( file_get_contents( $scratch . 'preparing.tar' ), 1 ) );
+		$restorer = new class extends \MainWP\Child\MainWP_Child_Backup_File_Restorer {
+			protected function gzip_preparation_budget() {
+				return 16384;
+			}
+		};
+		$outcome = $restorer->restore_slice(
+			array(),
+			array( 'parts' => array( $part ), 'hashes' => array( basename( $part ) => hash_file( 'sha256', $part ) ), 'extract_to' => $this->site ),
+			microtime( true ) + 10
+		);
+		$this->assertNull( $outcome['error'] );
+		$this->assertFalse( $outcome['done'] );
+		$this->assertGreaterThan( 0, $outcome['cursor']['tar_preparation']['written'] );
+		$this->assertCount( 1, glob( $scratch . '*.tmp' ) );
+		$task = $this->spine->get_task( $task_id );
+		$state = $this->spine->read_sub_state( $task, $this->dir );
+		$state['db_extract'] = $outcome['cursor'];
+		$serialized = $this->spine->write_sub_state( $task_id, $state, $this->dir, $task->version );
+		$this->assertNotFalse( $this->spine->checkpoint( $task_id, $task->version, array( 'sub_state' => $serialized ) ) );
+		$foreign = $this->dir . '/restore-foreign';
+		mkdir( $foreign );
+		file_put_contents( $foreign . '/keep.tmp', 'another restore' );
+		$cancel = $this->runner->cancel_restore_task( $task_id );
+		$this->assertSame( 'ok', $cancel['result'] );
+		$this->assertDirectoryDoesNotExist( $scratch );
+		$this->assertSame( 'another restore', file_get_contents( $foreign . '/keep.tmp' ) );
+		$this->assertFileDoesNotExist( $this->site . '/payload.txt' );
+	}
+
 	public function test_cancel_idle_restore_task_lands_failed_with_cancel_code() {
 		$task_id = $this->make_task( 'db', array( $this->make_db_artifact() ) );
 

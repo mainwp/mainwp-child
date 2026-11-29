@@ -1152,7 +1152,7 @@ class MainWP_Child_Restore_Task_Runner extends MainWP_Child_Backup_Task_Runner {
                 case MainWP_Child_Backup_Task::PHASE_RECEIVING_ARTIFACTS:
                     return $this->run_receiving( $task, $version, $sub_state, $backup_dir );
                 case MainWP_Child_Backup_Task::PHASE_VERIFYING_ARTIFACTS:
-                    return $this->run_verifying( $task, $version, $sub_state, $backup_dir );
+                    return $this->run_verifying( $task, $version, $sub_state, $backup_dir, $deadline );
                 case MainWP_Child_Backup_Task::PHASE_RESTORING_FILES:
                     return $this->run_restoring_files( $task, $version, $sub_state, $deadline, $backup_dir );
                 case MainWP_Child_Backup_Task::PHASE_SNAPSHOTTING_DB:
@@ -1731,21 +1731,42 @@ class MainWP_Child_Restore_Task_Runner extends MainWP_Child_Backup_Task_Runner {
     }
 
     /**
+     * Bound staged archive verification input independently of the slice deadline.
+     *
+     * @return int Maximum bytes verified per call.
+     */
+    protected function archive_verification_budget() {
+        return PHP_INT_MAX;
+    }
+
+    /**
      * Verifying phase: every artifact's bytes match its expected hash.
      *
      * @param object $task       Task row.
      * @param int    $version    Owned version.
      * @param array  $sub_state  Cursor.
      * @param string $backup_dir Scratch root.
+     * @param float  $deadline   Absolute slice deadline.
      *
      * @throws MainWP_Exception On a hash mismatch or a missing artifact.
      *
      * @return array Slice result.
      */
-    protected function run_verifying( $task, $version, $sub_state, $backup_dir ) {
+    protected function run_verifying( $task, $version, $sub_state, $backup_dir, $deadline = PHP_INT_MAX ) {
         $params  = $sub_state['params'];
         $scratch = $this->scratch_dir( $task->task_id, $backup_dir );
         $hashes  = $this->expected_hashes( $sub_state );
+
+        $fresh_native_slice = PHP_INT_SIZE >= 8 && ! method_exists( hash_init( 'sha256' ), '__serialize' );
+        if ( $fresh_native_slice && ! isset( $sub_state['artifact_verification'] ) ) {
+            foreach ( (array) $params['artifacts'] as $artifact ) {
+                if ( 'manifest' !== $artifact['role'] ) {
+                    // Earlier phases may have consumed the native hash attempt's slice.
+                    $sub_state['artifact_verification'] = array();
+                    return $this->checkpoint_sub_state( $task, $version, $sub_state, $backup_dir, true );
+                }
+            }
+        }
 
         foreach ( (array) $params['artifacts'] as $artifact ) {
             $base = $artifact['file'];
@@ -1760,9 +1781,25 @@ class MainWP_Child_Restore_Task_Runner extends MainWP_Child_Backup_Task_Runner {
                 throw new MainWP_Exception( esc_html( 'Restore artifact missing from the staging area: ' . $base ), null, MainWP_Backup_Error::ERR_FILE_CORRUPT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- escaped inline.
             }
             $expected = isset( $hashes[ $base ] ) ? $hashes[ $base ] : '';
-            $actual   = hash_file( 'sha256', $path );
-            if ( '' === $expected || ! is_string( $actual ) || ! hash_equals( $expected, $actual ) ) {
-                throw new MainWP_Exception( esc_html( 'Restore artifact failed its integrity check: ' . $base ), null, MainWP_Backup_Error::ERR_FILE_CORRUPT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- escaped inline.
+            if ( PHP_INT_SIZE >= 8 ) {
+                $receipt                                     = $sub_state['artifact_verification'][ $base ] ?? array();
+                $verified                                    = ( new MainWP_Child_Backup_Archive_Verifier() )->verify_slice( $path, $expected, $receipt, $deadline - 0.25, $this->archive_verification_budget() );
+                $sub_state['artifact_verification'][ $base ] = $verified['cursor'];
+                if ( null !== $verified['error'] ) {
+                    throw new MainWP_Exception( esc_html( 'Restore artifact failed its integrity check: ' . $base ), null, MainWP_Backup_Error::ERR_FILE_CORRUPT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- preserve the artifact integrity gate.
+                }
+                if ( ! $verified['done'] ) {
+                    return $this->checkpoint_sub_state( $task, $version, $sub_state, $backup_dir, true );
+                }
+                if ( $fresh_native_slice && empty( $receipt['done'] ) ) {
+                    // An uncheckpointable native hash must not start behind the previous archive's work.
+                    return $this->checkpoint_sub_state( $task, $version, $sub_state, $backup_dir, true );
+                }
+            } else {
+                $actual = hash_file( 'sha256', $path );
+                if ( '' === $expected || ! is_string( $actual ) || ! hash_equals( $expected, $actual ) ) {
+                    throw new MainWP_Exception( esc_html( 'Restore artifact failed its integrity check: ' . $base ), null, MainWP_Backup_Error::ERR_FILE_CORRUPT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- escaped inline.
+                }
             }
         }
 
@@ -1909,13 +1946,14 @@ class MainWP_Child_Restore_Task_Runner extends MainWP_Child_Backup_Task_Runner {
             $outcome              = $restorer->restore_slice(
                 $cursor['part_cursor'],
                 array(
-                    'parts'               => array( $path ),
-                    'hashes'              => array( $op['file'] => isset( $hashes[ $op['file'] ] ) ? $hashes[ $op['file'] ] : '' ),
-                    'extract_to'          => $this->site_root(),
-                    'mu_plugins_preserve' => $sub_state['mu_plugins_preserve'],
-                    'temp_owner'          => substr( hash( 'sha256', $task->task_id ), 0, 16 ),
-                    'after_file_change'   => $after_change,
-                    'checkpoint_cursor'   => function ( $part_cursor ) use ( $task, &$version, &$sub_state, &$cursor, $backup_dir, &$checkpoint_abandoned ) {
+                    'parts'                 => array( $path ),
+                    'hashes'                => array( $op['file'] => isset( $hashes[ $op['file'] ] ) ? $hashes[ $op['file'] ] : '' ),
+                    'verification_receipts' => $sub_state['artifact_verification'] ?? array(),
+                    'extract_to'            => $this->site_root(),
+                    'mu_plugins_preserve'   => $sub_state['mu_plugins_preserve'],
+                    'temp_owner'            => substr( hash( 'sha256', $task->task_id ), 0, 16 ),
+                    'after_file_change'     => $after_change,
+                    'checkpoint_cursor'     => function ( $part_cursor ) use ( $task, &$version, &$sub_state, &$cursor, $backup_dir, &$checkpoint_abandoned ) {
                         $cursor['part_cursor']     = $part_cursor;
                         $sub_state['file_restore'] = $cursor;
                         $checkpoint = $this->checkpoint_sub_state( $task, $version, $sub_state, $backup_dir, false );
@@ -3808,14 +3846,15 @@ class MainWP_Child_Restore_Task_Runner extends MainWP_Child_Backup_Task_Runner {
         $cursor  = isset( $sub_state['db_extract'] ) ? $sub_state['db_extract'] : array();
         $outcome = MainWP_Helper::protect_backup_path(
             $db_dir,
-            function () use ( $cursor, $scratch, $db_artifact, $hashes, $db_dir, $task, $deadline ) {
+            function () use ( $cursor, $scratch, $db_artifact, $hashes, $db_dir, $task, $deadline, $sub_state ) {
                 return $this->file_restorer()->restore_slice(
                     $cursor,
                     array(
-                        'parts'      => array( $scratch . $db_artifact['file'] ),
-                        'hashes'     => array( $db_artifact['file'] => isset( $hashes[ $db_artifact['file'] ] ) ? $hashes[ $db_artifact['file'] ] : '' ),
-                        'extract_to' => $db_dir,
-                        'temp_owner' => substr( hash( 'sha256', $task->task_id ), 0, 16 ),
+                        'parts'                 => array( $scratch . $db_artifact['file'] ),
+                        'hashes'                => array( $db_artifact['file'] => isset( $hashes[ $db_artifact['file'] ] ) ? $hashes[ $db_artifact['file'] ] : '' ),
+                        'verification_receipts' => $sub_state['artifact_verification'] ?? array(),
+                        'extract_to'            => $db_dir,
+                        'temp_owner'            => substr( hash( 'sha256', $task->task_id ), 0, 16 ),
                     ),
                     $deadline
                 );

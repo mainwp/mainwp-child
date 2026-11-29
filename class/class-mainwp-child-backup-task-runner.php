@@ -2108,7 +2108,7 @@ class MainWP_Child_Backup_Task_Runner { // phpcs:ignore Generic.Classes.OpeningB
             return $this->slice_result( $version, true, true );
         }
 
-        if ( isset( $sub_state['gzip_checkpoint'] ) ) {
+        if ( isset( $sub_state['gzip_checkpoint'] ) || ( $restore && ( isset( $sub_state['file_restore']['part_cursor']['tar_preparation'] ) || isset( $sub_state['db_extract']['tar_preparation'] ) ) ) ) {
             // The CAS now references this version. Never remove a successor's cursor.
             $prefix  = 'task_substate-' . sanitize_file_name( $task->task_id ) . '-v';
             $pattern = '/^' . preg_quote( $prefix, '/' ) . '(\d+)\.json$/';

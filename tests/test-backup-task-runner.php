@@ -999,6 +999,46 @@ class BackupTaskRunnerTest extends WP_UnitTestCase {
 		$this->assertCount( 2, glob( $this->backup_dir . '/task_substate-' . $id . '-v*.json' ) );
 	}
 
+	/** @dataProvider restore_preparation_cursor_cases */
+	public function test_restore_preparation_prunes_only_superseded_committed_sidecars( $type, $state ) {
+		$spine = MainWP_Child_Backup_Task::instance();
+		$id = $spine->create_task( $type );
+		$task = $spine->get_task( $id );
+		$checkpoint = new ReflectionMethod( MainWP_Child_Backup_Task_Runner::class, 'checkpoint_sub_state' );
+		$checkpoint->setAccessible( true );
+		$future = $this->backup_dir . '/task_substate-' . $id . '-v999999.json';
+		file_put_contents( $future, 'newer writer' );
+		for ( $slice = 0; $slice < 4; ++$slice ) {
+			$state['probe_slice'] = $slice;
+			$result = $checkpoint->invoke( $this->runner, $task, (int) $task->version, $state, $this->backup_dir, true );
+			$this->assertFalse( $result['abandon'] );
+			$task = $spine->get_task( $id );
+			$stored = $spine->read_sub_state( $task, $this->backup_dir );
+			$this->assertSame( $state['probe_slice'], $stored['probe_slice'] );
+			$this->assertSame( $state['file_restore'] ?? $state['db_extract'], $stored['file_restore'] ?? $stored['db_extract'] );
+			$this->assertFileExists( $future );
+			$this->assertCount( 2, glob( $this->backup_dir . '/task_substate-' . $id . '-v*.json' ), 'Keep only the committed cursor and a successor.' );
+		}
+		$state['probe_slice'] = 99;
+		$reject_save = function ( $query ) use ( $spine ) {
+			return 0 === strpos( $query, 'UPDATE ' . $spine->get_table_name() . ' SET' ) && false !== strpos( $query, 'sub_state =' ) ? $query . ' AND version = -1' : $query;
+		};
+		add_filter( 'query', $reject_save );
+		try { $rejected = $checkpoint->invoke( $this->runner, $task, (int) $task->version, $state, $this->backup_dir, true ); }
+		finally { remove_filter( 'query', $reject_save ); }
+		$this->assertTrue( $rejected['abandon'] );
+		$this->assertFileExists( $future );
+		$this->assertSame( 3, $spine->read_sub_state( $spine->get_task( $id ), $this->backup_dir )['probe_slice'] );
+	}
+
+	public function restore_preparation_cursor_cases() {
+		$cursor = array( 'tar_preparation' => array( 'written' => 65536, 'decoder' => array( 'dictionary' => str_repeat( '61', 32768 ) ) ) );
+		return array(
+			'file preparation' => array( 'restore_files', array( 'file_restore' => array( 'part_cursor' => $cursor ) ) ),
+			'database preparation' => array( 'restore_db', array( 'db_extract' => $cursor ) ),
+		);
+	}
+
 	public function test_gzip_completion_keeps_dump_when_state_save_is_lost() {
 		$spine = MainWP_Child_Backup_Task::instance();
 		$dump = $this->backup_dir . '/prepared.sql';

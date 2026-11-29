@@ -104,6 +104,34 @@ class MainWP_Child_Backup_File_Restorer { // phpcs:ignore Generic.Classes.Openin
     protected $preparation_limit_exceeded = false;
 
     /**
+     * Current slice's persisted preparation cursor.
+     *
+     * @var array
+     */
+    private $preparation_cursor = array();
+
+    /**
+     * Gzip preparation yielded with a durable checkpoint.
+     *
+     * @var bool
+     */
+    private $preparation_pending = false;
+
+    /**
+     * Newly prepared TAR content needs a fresh extraction budget.
+     *
+     * @var bool
+     */
+    private $preparation_finished = false;
+
+    /**
+     * Preparation failures reported through the existing extraction result.
+     *
+     * @var string|null
+     */
+    private $preparation_error;
+
+    /**
      * Live host bytes must survive every archive in an incremental chain.
      *
      * @var array
@@ -206,7 +234,18 @@ class MainWP_Child_Backup_File_Restorer { // phpcs:ignore Generic.Classes.Openin
         while ( $cursor['part_index'] < $part_count ) {
             $part = $parts[ $cursor['part_index'] ];
 
-            if ( 0 === $cursor['entry_index'] ) {
+            if ( PHP_INT_SIZE >= 8 && preg_match( '/\.tar\.gz$/i', $part ) ) {
+                $expected                       = $config['hashes'][ basename( $part ) ] ?? '';
+                $receipt                        = $cursor['archive_verification'] ?? ( $config['verification_receipts'][ basename( $part ) ] ?? array() );
+                $verified                       = ( new MainWP_Child_Backup_Archive_Verifier() )->verify_slice( $part, $expected, $receipt, $deadline - 0.25, $this->archive_verification_budget() );
+                $cursor['archive_verification'] = $verified['cursor'];
+                if ( null !== $verified['error'] ) {
+                    return $this->result( false, $cursor, $verified['error'] . ' Archive: ' . basename( $part ), MainWP_Backup_Error::ERR_FILE_CORRUPT );
+                }
+                if ( ! $verified['done'] ) {
+                    return $this->result( false, $cursor, null, null );
+                }
+            } elseif ( 0 === $cursor['entry_index'] ) {
                 $error = $this->verify_part_hash( $part, $config['hashes'] );
                 if ( null !== $error ) {
                     return $this->result( false, $cursor, $error, MainWP_Backup_Error::ERR_FILE_CORRUPT );
@@ -222,6 +261,7 @@ class MainWP_Child_Backup_File_Restorer { // phpcs:ignore Generic.Classes.Openin
 
             ++$cursor['part_index'];
             $cursor['entry_index'] = 0;
+            unset( $cursor['archive_verification'] );
         }
 
         return $this->result( true, $cursor, null, null );
@@ -318,11 +358,21 @@ class MainWP_Child_Backup_File_Restorer { // phpcs:ignore Generic.Classes.Openin
         // (8.4 returns empty entry streams), so compressed parts decompress
         // to a plain .tar first; the plain-tar reader is solid everywhere.
         $this->preparation_limit_exceeded = false;
+        $this->preparation_pending        = false;
+        $this->preparation_finished       = false;
+        $this->preparation_error          = null;
+        $this->preparation_cursor         =& $cursor;
         $timed_out                        = false;
         $plain                            = $this->plain_tar_for( $part, $deadline, $timed_out );
         if ( null === $plain ) {
             if ( $this->preparation_limit_exceeded ) {
                 return $this->result( false, $cursor, 'The compressed archive ' . basename( $part ) . ' expands beyond the restore size limit.', MainWP_Backup_Error::ERR_RESTORE_EXTRACT );
+            }
+            if ( $this->preparation_pending ) {
+                return $this->result( false, $cursor, null, null );
+            }
+            if ( null !== $this->preparation_error ) {
+                return $this->result( false, $cursor, $this->preparation_error . ' Archive: ' . basename( $part ), MainWP_Backup_Error::ERR_RESTORE_EXTRACT );
             }
             if ( $timed_out ) {
                 if ( $did_work ) {
@@ -345,10 +395,16 @@ class MainWP_Child_Backup_File_Restorer { // phpcs:ignore Generic.Classes.Openin
             $message = preg_match( '/\.tar\.(gz|bz2)$/i', $part ) ? 'Could not decompress archive: ' : 'Could not prepare archive for reading: ';
             return $this->result( false, $cursor, $message . basename( $part ), MainWP_Backup_Error::ERR_RESTORE_EXTRACT );
         }
+        unset( $cursor['tar_preparation'] );
 
         if ( ! $this->phar_available() ) {
             $this->discard_plain_tar( $part, $plain );
             return $this->result( false, $cursor, 'The PHP phar extension is disabled on this site. The restore needs it to read .tar archives.', MainWP_Backup_Error::ERR_RESTORE_EXTRACT );
+        }
+
+        // A large first entry cannot share the budget already spent decoding its archive.
+        if ( $this->preparation_finished && filesize( $plain ) > 0 ) {
+            return $this->result( false, $cursor, null, null );
         }
 
         // Validate every header before PharData parses the archive, so it never reads a shape the walk refuses.
@@ -447,12 +503,8 @@ class MainWP_Child_Backup_File_Restorer { // phpcs:ignore Generic.Classes.Openin
     /**
      * Resolve a tar part to a plain (uncompressed) tar on disk.
      *
-     * A .tar passes through; .tar.gz and .tar.bz2 stream into a sibling temp
-     * file. Decompression is bounded by the slice deadline and cannot be
-     * resumed across requests (the stream state is not serializable), so a
-     * stream that cannot finish inside one slice is refused rather than
-     * restarted from byte 0 every slice. The refusal sets $timed_out so the
-     * caller can guide the operator to the uncompressed .tar format.
+     * Gzip preparation persists decoder state and output length across requests.
+     * Bzip2 still uses the native stream and must finish within the deadline.
      *
      * @param string    $part      Archive path.
      * @param float|int $deadline  Absolute epoch the decompression must finish by.
@@ -498,6 +550,11 @@ class MainWP_Child_Backup_File_Restorer { // phpcs:ignore Generic.Classes.Openin
 
         if ( file_exists( $plain ) && filesize( $plain ) > 0 ) {
             return $plain; // A prior slice already decompressed it.
+        }
+
+        // Keep the existing native path on 32-bit PHP, where large archive offsets cannot be represented.
+        if ( PHP_INT_SIZE >= 8 && preg_match( '/\.tar\.gz$/i', $part ) ) {
+            return $this->prepare_gzip( $part, $plain, $deadline );
         }
 
         $gzip  = (bool) preg_match( '/\.tar\.gz$/i', $part );
@@ -565,6 +622,279 @@ class MainWP_Child_Backup_File_Restorer { // phpcs:ignore Generic.Classes.Openin
             return null;
         }
         return $plain;
+    }
+
+    /**
+     * Bound staged input verification independently of the time deadline.
+     *
+     * @return int Maximum input bytes per verification call.
+     */
+    protected function archive_verification_budget() {
+        return PHP_INT_MAX;
+    }
+
+    /**
+     * Bound output per slice independently of the elapsed work budget.
+     *
+     * @return int Maximum decoded bytes before yielding.
+     */
+    protected function gzip_preparation_budget() {
+        return PHP_INT_MAX;
+    }
+
+    /**
+     * Decode into one owned partial file, truncating any uncommitted tail.
+     *
+     * @param string $part     Immutable received artifact.
+     * @param string $plain    Completed plain TAR path.
+     * @param float  $deadline Absolute slice deadline.
+     * @return string|null Ready path, or null on yield or failure.
+     * @throws \RuntimeException Internal I/O and integrity failures are converted to the preparation result.
+     */
+    private function prepare_gzip( $part, $plain, $deadline ) {
+        $lock = $this->open_preparation_lock( $plain . '.prepare.lock' );
+        if ( false === $lock ) {
+            $this->preparation_error = 'Could not open the compressed archive preparation lock.';
+            return null;
+        }
+        $would_block = 0;
+        $locked      = $this->lock_preparation( $lock, $would_block );
+        if ( ! $locked && $would_block ) {
+            fclose( $lock ); // phpcs:ignore WordPress.WP.AlternativeFunctions -- paired with the preparation lock handle.
+            $this->preparation_pending = true;
+            return null;
+        }
+        $out = null;
+        $tmp = null;
+        try {
+            $saved = $this->preparation_cursor['tar_preparation'] ?? array();
+            if ( empty( $saved ) ) {
+                $saved = array(
+                    'part'    => basename( $part ),
+                    'token'   => bin2hex( random_bytes( 6 ) ),
+                    'written' => 0,
+                    'decoder' => array(),
+                );
+            }
+            if ( ( $saved['part'] ?? null ) !== basename( $part ) || ! is_string( $saved['token'] ?? null )
+                || ! preg_match( '/^[0-9a-f]{12}\z/', $saved['token'] ) || ! is_int( $saved['written'] ?? null ) || $saved['written'] < 0 ) {
+                throw new \RuntimeException( 'Invalid compressed archive checkpoint.' );
+            }
+            $tmp = $plain . '.' . $saved['token'] . '.tmp';
+            $this->sweep_stale_plain_temps( $plain, $tmp );
+            $out = @fopen( $tmp, 'c+b' ); // phpcs:ignore WordPress.WP.AlternativeFunctions, WordPress.PHP.NoSilencedErrors.Discouraged -- resumable native stream; open failures are reported below.
+            MainWP_Helper::protect_backup_path( $tmp );
+            if ( false === $out ) {
+                throw new \RuntimeException( 'Could not open prepared archive.' );
+            }
+            $stat = fstat( $out );
+            if ( false === $stat || $stat['size'] < $saved['written'] || ! ftruncate( $out, $saved['written'] ) || 0 !== fseek( $out, $saved['written'] ) ) {
+                throw new \RuntimeException( 'Could not resume prepared archive.' );
+            }
+            $written    = $saved['written'];
+            $limits     = $this->extraction_limits();
+            $compressed = filesize( $part );
+            $emit       = function ( $bytes ) use ( $out, &$written, $limits, $compressed, $plain ) {
+                $length = strlen( $bytes );
+                if ( $written + $length > $limits['expanded_bytes'] || ( $compressed >= $limits['ratio_min_bytes'] && $written + $length > $compressed * $limits['ratio'] ) ) {
+                    $this->preparation_limit_exceeded = true;
+                    throw new \RuntimeException( 'Compressed archive exceeds restore limits.' );
+                }
+                $free = function_exists( 'disk_free_space' ) ? @disk_free_space( dirname( $plain ) ) : false; // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- unavailable disk-space information cannot confirm exhaustion.
+                if ( is_numeric( $free ) && $free < $length ) {
+                    throw new \RuntimeException( 'Insufficient disk space for prepared archive.' );
+                }
+                $stored = @fwrite( $out, $bytes ); // phpcs:ignore WordPress.WP.AlternativeFunctions, WordPress.PHP.NoSilencedErrors.Discouraged -- a short or failed native write refuses preparation.
+                if ( strlen( $bytes ) !== $stored ) {
+                    throw new \RuntimeException( 'Could not write prepared archive.' );
+                }
+                $written += $length;
+            };
+            $lock_stat  = fstat( $lock );
+            if ( false === $lock_stat || $lock_stat['size'] > 1 || ! rewind( $lock ) ) {
+                throw new \RuntimeException( 'Could not read compressed archive preparation state.' );
+            }
+            $attempted = 1 === $lock_stat['size'];
+            if ( $attempted && '1' !== fread( $lock, 1 ) ) { // phpcs:ignore WordPress.WP.AlternativeFunctions -- read the bounded marker through the held native lock handle.
+                throw new \RuntimeException( 'Invalid compressed archive preparation state.' );
+            }
+            $native_done = false;
+            if ( ! $attempted && 0 === $written && empty( $saved['decoder'] ) && function_exists( 'inflate_init' ) && function_exists( 'inflate_get_read_len' ) ) {
+                // Persist the one-time attempt even if this process dies before its task checkpoint.
+                if ( 1 !== fwrite( $lock, '1' ) || ! fflush( $lock ) ) { // phpcs:ignore WordPress.WP.AlternativeFunctions -- the marker and lock must use the same native handle.
+                    throw new \RuntimeException( 'Could not checkpoint compressed archive preparation.' );
+                }
+                $native_done = $this->prepare_gzip_native( $part, $deadline - 0.5, $emit, $written );
+                if ( ! $native_done ) {
+                    if ( ! ftruncate( $out, 0 ) || 0 !== fseek( $out, 0 ) ) {
+                        throw new \RuntimeException( 'Could not restart compressed archive preparation.' );
+                    }
+                    $written = 0;
+                }
+            }
+            if ( $native_done ) {
+                $result = array(
+                    'done'  => true,
+                    'state' => array( 'total' => $written ),
+                );
+            } else {
+                $decoder = new MainWP_Child_Backup_Gzip_Decoder( $part, $saved['decoder'] );
+                // Leave time to flush the output and persist the cursor before the runner's deadline.
+                $result = $decoder->read_slice( $deadline - 0.25, $emit, $this->gzip_preparation_budget() );
+            }
+            $flushed = fflush( $out );
+            $closed  = $this->close_out( $out );
+            $out     = null;
+            clearstatcache( true, $tmp );
+            if ( ! $flushed || ! $closed || filesize( $tmp ) !== $written || $result['state']['total'] !== $written ) {
+                throw new \RuntimeException( 'Could not checkpoint prepared archive.' );
+            }
+            if ( $result['done'] ) {
+                if ( ! @rename( $tmp, $plain ) ) { // phpcs:ignore WordPress.WP.AlternativeFunctions, WordPress.PHP.NoSilencedErrors.Discouraged -- publish only the complete integrity-checked output; failure is reported below.
+                    throw new \RuntimeException( 'Could not publish prepared archive.' );
+                }
+                unset( $this->preparation_cursor['tar_preparation'] );
+                $this->preparation_finished = true;
+                return $plain;
+            }
+            $saved['written']                            = $written;
+            $saved['decoder']                            = $result['state'];
+            $this->preparation_cursor['tar_preparation'] = $saved;
+            $this->preparation_pending                   = true;
+            return null;
+        } catch ( \Throwable $e ) {
+            $this->preparation_error = $e->getMessage();
+            if ( is_resource( $out ) ) {
+                fclose( $out ); // phpcs:ignore WordPress.WP.AlternativeFunctions -- release the rejected preparation stream.
+            }
+            if ( null !== $tmp && file_exists( $tmp ) ) {
+                wp_delete_file( $tmp );
+            }
+            unset( $this->preparation_cursor['tar_preparation'] );
+            return null;
+        } finally {
+            if ( $locked ) {
+                flock( $lock, LOCK_UN );
+            }
+            fclose( $lock ); // phpcs:ignore WordPress.WP.AlternativeFunctions -- paired with the artifact lock handle.
+        }
+    }
+
+    /**
+     * Keep restores usable when the host cannot provide advisory locking.
+     *
+     * @param resource $handle      Writable preparation lock handle.
+     * @param int      $would_block Native contention signal, independent of other failures.
+     * @return bool Whether the lock was acquired.
+     */
+    protected function lock_preparation( $handle, &$would_block ) {
+        $would_block = 0;
+        $reason      = 'flock is unavailable';
+        if ( function_exists( 'flock' ) ) {
+            $reason = null;
+            $before = error_get_last();
+            try {
+                $locked = @flock( $handle, LOCK_EX | LOCK_NB, $would_block ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- report one compatibility warning instead of emitting a native warning into the response.
+            } catch ( \Throwable $error ) {
+                $locked = false;
+                $reason = $error->getMessage();
+            }
+            if ( $locked || $would_block ) {
+                return $locked;
+            }
+            if ( null === $reason ) {
+                $last   = error_get_last();
+                $reason = is_array( $last ) && $last !== $before ? $last['message'] : 'flock returned false without contention';
+            }
+        }
+        error_log( '[MainWP Restore] Warning: continuing archive preparation without an advisory lock: ' . $reason ); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- host locking failures need a warning even when debug mode is off.
+        return false;
+    }
+
+    /**
+     * Open stable writable arbitration separate from immutable archive reads.
+     *
+     * @param string $path Task-owned preparation lock.
+     * @return resource|false Lock handle.
+     */
+    protected function open_preparation_lock( $path ) {
+        $handle = @fopen( $path, 'c+b' ); // phpcs:ignore WordPress.WP.AlternativeFunctions, WordPress.PHP.NoSilencedErrors.Discouraged -- writable handles support remote locking; failure is reported to the task.
+        if ( false !== $handle ) {
+            MainWP_Helper::protect_backup_path( $path );
+        }
+        return $handle;
+    }
+
+    /**
+     * Try native decoding once; an unfinished attempt switches to persisted decoding.
+     *
+     * @param string   $part     Immutable gzip source.
+     * @param float    $deadline Native attempt deadline.
+     * @param callable $emit     Bounded output writer.
+     * @param int      $written  Output byte count.
+     * @return bool Whether all members completed and validated.
+     * @throws \RuntimeException Invalid input or read failures.
+     */
+    private function prepare_gzip_native( $part, $deadline, $emit, &$written ) {
+        $input = @fopen( $part, 'rb' ); // phpcs:ignore WordPress.WP.AlternativeFunctions, WordPress.PHP.NoSilencedErrors.Discouraged -- immutable source is not exclusively locked.
+        if ( false === $input ) {
+            throw new \RuntimeException( 'Could not read compressed archive.' );
+        }
+        $context = null;
+        $members = 0;
+        try {
+            while ( ! feof( $input ) ) {
+                if ( microtime( true ) >= $deadline || $written >= $this->gzip_preparation_budget() ) {
+                    return false;
+                }
+                $bytes = fread( $input, 8192 ); // phpcs:ignore WordPress.WP.AlternativeFunctions -- bounded native input to zlib; read failures abort preparation.
+                if ( false === $bytes ) {
+                    throw new \RuntimeException( 'Could not read compressed archive.' );
+                }
+                if ( '' === $bytes ) {
+                    if ( ! feof( $input ) ) {
+                        throw new \RuntimeException( 'Could not read compressed archive.' );
+                    }
+                    break;
+                }
+                while ( '' !== $bytes ) {
+                    if ( microtime( true ) >= $deadline || $written >= $this->gzip_preparation_budget() ) {
+                        return false;
+                    }
+                    if ( null === $context ) {
+                        $context = inflate_init( ZLIB_ENCODING_GZIP );
+                        if ( false === $context ) {
+                            throw new \RuntimeException( 'Could not initialize compressed archive preparation.' );
+                        }
+                    }
+                    $before = inflate_get_read_len( $context );
+                    $output = @inflate_add( $context, $bytes, ZLIB_SYNC_FLUSH ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- invalid gzip members are reported without leaking native warnings into responses.
+                    if ( false === $output ) {
+                        throw new \RuntimeException( 'The compressed archive failed its integrity check.' );
+                    }
+                    $consumed = inflate_get_read_len( $context ) - $before;
+                    if ( $consumed < 0 ) {
+                        // zlib's unsigned-long counter is 32-bit on some 64-bit hosts.
+                        $consumed += 4294967296;
+                    }
+                    if ( $consumed <= 0 || $consumed > strlen( $bytes ) ) {
+                        throw new \RuntimeException( 'The compressed archive is invalid.' );
+                    }
+                    $emit( $output );
+                    $bytes = substr( $bytes, $consumed );
+                    if ( ZLIB_STREAM_END === inflate_get_status( $context ) ) {
+                        ++$members;
+                        $context = null;
+                    }
+                }
+            }
+            if ( null !== $context || 0 === $members ) {
+                throw new \RuntimeException( 'The compressed archive is truncated.' );
+            }
+            return true;
+        } finally {
+            fclose( $input ); // phpcs:ignore WordPress.WP.AlternativeFunctions -- paired with the native source handle.
+        }
     }
 
     /**
