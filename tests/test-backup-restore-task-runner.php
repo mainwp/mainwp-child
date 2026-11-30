@@ -1037,6 +1037,8 @@ class Ssrf_Resolver_Test_Restore_Runner extends MainWP_Child_Restore_Task_Runner
  */
 class BackupRestoreTaskRunnerTest extends WP_UnitTestCase {
 
+	const CONFIG_PASSWORD_SENTINEL = 'pw-sentinel-41d7e2';
+
 	/**
 	 * Scratch dir.
 	 *
@@ -1298,6 +1300,26 @@ class BackupRestoreTaskRunnerTest extends WP_UnitTestCase {
 	}
 
 	/**
+	 * Config text that names this test site's own database.
+	 *
+	 * @param string $extra Extra text appended.
+	 * @param array  $over  Constant => replacement define() line, '' to drop it.
+	 * @return string
+	 */
+	protected function same_site_config( $extra = '', $over = array() ) {
+		$lines = array_merge(
+			array(
+				'DB_NAME'     => "define( 'DB_NAME', '" . DB_NAME . "' );",
+				'DB_USER'     => "define( 'DB_USER', '" . DB_USER . "' );",
+				'DB_PASSWORD' => "define( 'DB_PASSWORD', '" . self::CONFIG_PASSWORD_SENTINEL . "' );",
+				'DB_HOST'     => "define( 'DB_HOST', '" . DB_HOST . "' );",
+			),
+			$over
+		);
+		return "<?php\n" . implode( "\n", array_filter( $lines, 'strlen' ) ) . "\n" . $extra;
+	}
+
+	/**
 	 * Drive the task to a terminal phase.
 	 *
 	 * @param string $task_id Task id.
@@ -1509,13 +1531,14 @@ class BackupRestoreTaskRunnerTest extends WP_UnitTestCase {
 		file_put_contents( $this->site . '/obsolete.php', 'obsolete' );
 		file_put_contents( $this->site . '/prepend.php', 'server loader' );
 		$this->runner->test_config_includes->prepend = $this->site . '/prepend.php';
-		$archive = $this->make_named_zip_artifact( 'leaf.zip', array( 'wp-config.php' => '<?php /* snapshot config */', 'snapshot.txt' => 'snapshot' ) );
+		$snapshot = $this->same_site_config( '/* snapshot config */' );
+		$archive = $this->make_named_zip_artifact( 'leaf.zip', array( 'wp-config.php' => $snapshot, 'snapshot.txt' => 'snapshot' ) );
 		$task = $this->drive( $this->make_task( 'files', array( $archive, $this->make_manifest_artifact( array( 'wp-config.php', 'snapshot.txt' ) ) ), $this->reconcile_options() ) );
 		$sub = $this->spine->read_sub_state( $task, $this->dir );
 		$this->assertSame( MainWP_Child_Backup_Task::PHASE_COMPLETED, $task->phase );
 		$this->assertSame( array( 'paths' => array( 'prepend.php' ), 'config' => 'manifest' ), $sub['config_include'] );
 		$this->assertSame( 0, $this->runner->test_config_includes->reads );
-		$this->assertSame( '<?php /* snapshot config */', file_get_contents( $this->site . '/wp-config.php' ) );
+		$this->assertSame( $snapshot, file_get_contents( $this->site . '/wp-config.php' ) );
 		$this->assertFileDoesNotExist( $this->site . '/obsolete.php' );
 		$this->assertSame( 'server loader', file_get_contents( $this->site . '/prepend.php' ) );
 		$this->assertSame( array( 'config_include' => 1 ), $sub['verification']['reconcile']['kept_by_reason'] );
@@ -10397,5 +10420,103 @@ class BackupRestoreTaskRunnerTest extends WP_UnitTestCase {
             'legacy URL rewrite' => array( false, false, true, true ),
         );
     }
+
+	protected function site_config_state() {
+		$path = $this->site . '/wp-config.php';
+		clearstatcache( true, $path );
+		return array( hash_file( 'sha256', $path ), filemtime( $path ), fileperms( $path ) & 0777, fileinode( $path ) );
+	}
+
+	protected function place_live_config() {
+		file_put_contents( $this->site . '/wp-config.php', "<?php /* this site's config */\n" );
+		chmod( $this->site . '/wp-config.php', 0640 );
+		touch( $this->site . '/wp-config.php', 1600000000 );
+	}
+
+	protected function assert_no_sentinel( $task ) {
+		global $wpdb;
+		$row = $this->spine->get_task( $task->task_id );
+		$this->assertStringNotContainsString( self::CONFIG_PASSWORD_SENTINEL, (string) $row->sub_state );
+		$this->assertStringNotContainsString( 'other_database', (string) $row->sub_state );
+		$this->assertSame( '0', (string) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM {$wpdb->options} WHERE option_value LIKE %s OR option_value LIKE %s", '%' . self::CONFIG_PASSWORD_SENTINEL . '%', '%other_database%' ) ) );
+		$this->assertSame( array(), glob( $this->site . '/.mainwp-restore-*' ) );
+	}
+
+	public function test_same_site_config_is_restored() {
+		$this->place_live_config();
+		$archived = $this->same_site_config( '/* archived */' );
+		$archive  = $this->make_named_zip_artifact( 'site.zip', array( 'wp-config.php' => $archived, 'wp-content/uploads/restored.txt' => 'restored-content' ) );
+		$task     = $this->drive( $this->make_task( 'full', array( $archive, $this->make_db_artifact() ) ) );
+		$sub      = $this->spine->read_sub_state( $task, $this->dir );
+		$this->assertSame( MainWP_Child_Backup_Task::PHASE_COMPLETED, $task->phase );
+		$this->assertSame( $archived, file_get_contents( $this->site . '/wp-config.php' ) );
+		$this->assertSame( 0640, fileperms( $this->site . '/wp-config.php' ) & 0777 );
+		$this->assertArrayNotHasKey( 'notes', $sub['verification'] );
+		$this->assertArrayNotHasKey( 'config_kept', $sub['verification'] );
+	}
+
+	public function test_config_with_only_another_password_is_restored_as_same_site() {
+		$this->place_live_config();
+		// Same name, user and host as this site; the archived password is a sentinel this site does not use.
+		$archived = $this->same_site_config();
+		$archive  = $this->make_named_zip_artifact( 'site.zip', array( 'wp-config.php' => $archived ) );
+		$task     = $this->drive( $this->make_task( 'full', array( $archive, $this->make_db_artifact() ) ) );
+		$sub      = $this->spine->read_sub_state( $task, $this->dir );
+		$this->assertSame( MainWP_Child_Backup_Task::PHASE_COMPLETED, $task->phase );
+		$this->assertSame( hash( 'sha256', $archived ), hash_file( 'sha256', $this->site . '/wp-config.php' ) );
+		$this->assertArrayNotHasKey( 'config_kept', $sub['verification'] );
+		$this->assertStringNotContainsString( self::CONFIG_PASSWORD_SENTINEL, (string) $this->spine->get_task( $task->task_id )->sub_state );
+	}
+
+	public static function recreated_install_settings() {
+		return array(
+			'database name' => array( 'DB_NAME', "define( 'DB_NAME', 'other_database' );" ),
+			'database user' => array( 'DB_USER', "define( 'DB_USER', 'other_database' );" ),
+			'database host' => array( 'DB_HOST', "define( 'DB_HOST', 'other_database' );" ),
+			'not a literal' => array( 'DB_NAME', "define( 'DB_NAME', getenv( 'other_database' ) );" ),
+		);
+	}
+
+	/** @dataProvider recreated_install_settings */
+	public function test_recreated_install_keeps_config( $name, $line ) {
+		$this->place_live_config();
+		$before  = $this->site_config_state();
+		$archive = $this->make_named_zip_artifact( 'site.zip', array( 'wp-config.php' => $this->same_site_config( '', array( $name => $line ) ), 'wp-content/uploads/restored.txt' => 'restored-content' ) );
+		$task    = $this->drive( $this->make_task( 'full', array( $archive, $this->make_db_artifact() ) ) );
+		$sub     = $this->spine->read_sub_state( $task, $this->dir );
+		$this->assertSame( MainWP_Child_Backup_Task::PHASE_COMPLETED, $task->phase );
+		$this->assertSame( $before, $this->site_config_state() );
+		$this->assertSame( 'restored-content', file_get_contents( $this->site . '/wp-content/uploads/restored.txt' ) );
+		$this->assertTrue( $sub['verification']['config_kept'] );
+		$this->assertSame( array( "This site's wp-config.php was kept. Custom settings from the backup's wp-config.php were not restored." ), $sub['verification']['notes'] );
+		$this->assertSame( 'applied', $sub['verification']['outcome']['files'] );
+		$this->assert_no_sentinel( $task );
+	}
+
+	public function test_files_only_restore_onto_recreated_install_keeps_config() {
+		$this->place_live_config();
+		$before  = $this->site_config_state();
+		$archive = $this->make_named_zip_artifact( 'files.zip', array( 'wp-config.php' => $this->same_site_config( '', array( 'DB_HOST' => "define( 'DB_HOST', 'other_database' );" ) ), 'wp-content/uploads/restored.txt' => 'restored-content' ), 'full' );
+		$task    = $this->drive( $this->make_task( 'files', array( $archive ) ) );
+		$sub     = $this->spine->read_sub_state( $task, $this->dir );
+		$this->assertSame( MainWP_Child_Backup_Task::PHASE_COMPLETED, $task->phase );
+		$this->assertSame( $before, $this->site_config_state() );
+		$this->assertTrue( $sub['verification']['config_kept'] );
+	}
+
+	public function test_cli_owner_restore_reports_the_kept_config_note() {
+		$cli = new class( $this->runner, $this->spine, 0 ) extends \MainWP\Child\MainWP_Child_CLI_Restore_Runner {
+			public function notes_for( $task ) {
+				return $this->read_notes( $task );
+			}
+		};
+		$this->place_live_config();
+		$before  = $this->site_config_state();
+		$archive = $this->make_named_zip_artifact( 'site.zip', array( 'wp-config.php' => $this->same_site_config( '', array( 'DB_NAME' => "define( 'DB_NAME', 'other_database' );" ) ) ) );
+		$task    = $cli->drive_to_terminal( $this->spine->get_task( $this->make_task( 'full', array( $archive, $this->make_db_artifact() ) ) ) );
+		$this->assertSame( MainWP_Child_Backup_Task::PHASE_COMPLETED, $task->phase );
+		$this->assertSame( array( "This site's wp-config.php was kept. Custom settings from the backup's wp-config.php were not restored." ), $cli->notes_for( $task ) );
+		$this->assertSame( $before, $this->site_config_state() );
+	}
 
 }

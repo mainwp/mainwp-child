@@ -138,6 +138,14 @@ class MainWP_Child_Backup_File_Restorer { // phpcs:ignore Generic.Classes.Openin
      */
     private $mu_plugins_preserve = array();
 
+    /**
+     * Whether extraction targets the site root, where wp-config.php needs a decision.
+     *
+     * @var bool
+     */
+    private $check_site_config = false;
+
+    const MAX_CONFIG_BYTES           = 1048576;
     const MAX_EXTRACT_ENTRIES        = 2000000;
     const MAX_NAME_BYTES             = 512000000; // The entry limit at 256 bytes per name, the longest a ustar header holds without a long-name record.
     const MAX_EXPANDED_BYTES         = 68719476736;
@@ -189,6 +197,7 @@ class MainWP_Child_Backup_File_Restorer { // phpcs:ignore Generic.Classes.Openin
      * @param array     $cursor   Resume cursor (empty array on first call).
      * @param array     $config   { parts: string[], hashes: array<string,string>
      *                            keyed by basename, extract_to: string,
+     *                            check_site_config?: bool (extract_to is the site root),
      *                            checkpoint_cursor?: callable,
      *                            temp_owner?: string (lowercase hex, stable per task) }.
      * @param float|int $deadline Absolute epoch the slice must yield by.
@@ -223,6 +232,7 @@ class MainWP_Child_Backup_File_Restorer { // phpcs:ignore Generic.Classes.Openin
         }
 
         $this->mu_plugins_preserve = isset( $config['mu_plugins_preserve'] ) ? $config['mu_plugins_preserve'] : array();
+        $this->check_site_config   = ! empty( $config['check_site_config'] );
         $this->checkpoint_cursor   = isset( $config['checkpoint_cursor'] ) ? $config['checkpoint_cursor'] : null;
         $this->after_file_change   = $config['after_file_change'] ?? null;
         $this->file_changed        = false;
@@ -466,17 +476,27 @@ class MainWP_Child_Backup_File_Restorer { // phpcs:ignore Generic.Classes.Openin
                     }
                 } else {
                     $target = static::validate_extract_path( $entry['name'], $extract_to );
-                    $stream = fopen( $plain, 'rb' ); // phpcs:ignore WordPress.WP.AlternativeFunctions -- read the validated payload without phar URL parsing.
-                    if ( false === $stream ) {
-                        throw new \Exception( sprintf( 'Could not read archive entry: %s.', esc_html( $entry['name'] ) ) );
-                    }
-                    try {
-                        if ( 0 !== fseek( $stream, $entry['offset'] ) ) { // phpcs:ignore WordPress.WP.AlternativeFunctions -- validated payload offset.
-                            throw new \Exception( 'Could not seek to archive entry.' );
+                    $open   = function () use ( $plain, $entry ) {
+                        $member = fopen( $plain, 'rb' ); // phpcs:ignore WordPress.WP.AlternativeFunctions -- read the validated payload without phar URL parsing.
+                        if ( false !== $member && 0 !== fseek( $member, $entry['offset'] ) ) { // phpcs:ignore WordPress.WP.AlternativeFunctions -- validated payload offset.
+                            fclose( $member ); // phpcs:ignore WordPress.WP.AlternativeFunctions -- paired with fopen above.
+                            return false;
                         }
-                        $this->write_entry_stream( $stream, $target, $cursor, 0, $entry['name'], $extract_to, $entry['size'] );
-                    } finally {
-                        fclose( $stream ); // phpcs:ignore WordPress.WP.AlternativeFunctions -- paired with fopen above.
+                        return $member;
+                    };
+                    if ( ! $this->skips_site_config( $target, $extract_to, $open, $entry['size'], $cursor ) ) {
+                        $stream = fopen( $plain, 'rb' ); // phpcs:ignore WordPress.WP.AlternativeFunctions -- read the validated payload without phar URL parsing.
+                        if ( false === $stream ) {
+                            throw new \Exception( sprintf( 'Could not read archive entry: %s.', esc_html( $entry['name'] ) ) );
+                        }
+                        try {
+                            if ( 0 !== fseek( $stream, $entry['offset'] ) ) { // phpcs:ignore WordPress.WP.AlternativeFunctions -- validated payload offset.
+                                throw new \Exception( 'Could not seek to archive entry.' );
+                            }
+                            $this->write_entry_stream( $stream, $target, $cursor, 0, $entry['name'], $extract_to, $entry['size'] );
+                        } finally {
+                            fclose( $stream ); // phpcs:ignore WordPress.WP.AlternativeFunctions -- paired with fopen above.
+                        }
                     }
                 }
             } catch ( \Exception $e ) {
@@ -1465,6 +1485,11 @@ class MainWP_Child_Backup_File_Restorer { // phpcs:ignore Generic.Classes.Openin
                 continue;
             }
 
+            // Extraction kept this site's own config, so the chain must not remove it either.
+            if ( ! empty( $cursor['config_kept'] ) && $this->is_site_config( $target, $extract_to ) ) {
+                continue;
+            }
+
             // A link is never deleted, so where its parent resolves cannot matter.
             if ( is_link( rtrim( $target, '/' ) ) ) {
                 $this->record_kept_symlink( $relpath, $cursor );
@@ -1594,6 +1619,12 @@ class MainWP_Child_Backup_File_Restorer { // phpcs:ignore Generic.Classes.Openin
         }
 
         $target = static::validate_extract_path( $entry_name, $extract_to );
+        $open   = function () use ( $zip, $name ) {
+            return $zip->getStream( $name );
+        };
+        if ( $this->skips_site_config( $target, $extract_to, $open, null, $cursor ) ) {
+            return;
+        }
 
         $stream = $zip->getStream( $name );
         if ( false === $stream ) {
@@ -1605,6 +1636,112 @@ class MainWP_Child_Backup_File_Restorer { // phpcs:ignore Generic.Classes.Openin
         } finally {
             fclose( $stream ); // phpcs:ignore WordPress.WP.AlternativeFunctions -- paired with getStream above.
         }
+    }
+
+    /**
+     * Whether a validated target is the site root's wp-config.php, including aliases such as ./wp-config.php.
+     *
+     * @param string $target     Validated target path.
+     * @param string $extract_to Site root.
+     * @return bool
+     */
+    private function is_site_config( $target, $extract_to ) {
+        $root   = realpath( $extract_to );
+        $parent = realpath( dirname( $target ) );
+        return false !== $root && false !== $parent && $parent . '/' . basename( $target ) === $root . '/wp-config.php';
+    }
+
+    /**
+     * Keep this site's wp-config.php when the backup came from an install with other database settings.
+     *
+     * The member is read into memory before any temp exists, so a skipped config
+     * never touches the disk. Each archived config in a chain is decided on its own.
+     *
+     * @param string   $target     Validated target path.
+     * @param string   $extract_to Extraction root.
+     * @param callable $open       Returns a fresh stream at the member start, or false.
+     * @param int|null $size       Exact TAR payload length; null for a ZIP member.
+     * @param array    $cursor     Extraction cursor (by reference).
+     * @return bool Whether the member must be skipped.
+     */
+    private function skips_site_config( $target, $extract_to, $open, $size, &$cursor ) {
+        if ( ! $this->check_site_config || ! $this->is_site_config( $target, $extract_to ) ) {
+            return false;
+        }
+        $source = $this->read_config_member( $open, $size );
+        if ( null !== $source && static::archived_config_matches_site( $source ) ) {
+            $cursor['config_kept']     = false;
+            $cursor['config_replaced'] = true;
+            return false;
+        }
+        $cursor['config_kept'] = true;
+        return true;
+    }
+
+    /**
+     * Read a bounded config member; anything unreadable or oversized counts as unknown.
+     *
+     * @param callable $open Returns a fresh stream at the member start, or false.
+     * @param int|null $size Exact TAR payload length; null to read to EOF.
+     * @return string|null Member bytes, or null.
+     */
+    private function read_config_member( $open, $size ) {
+        if ( null !== $size && $size > self::MAX_CONFIG_BYTES ) {
+            return null;
+        }
+        $stream = call_user_func( $open );
+        if ( ! is_resource( $stream ) ) {
+            return null;
+        }
+        $left  = null === $size ? self::MAX_CONFIG_BYTES + 1 : $size;
+        $bytes = '';
+        try {
+            while ( $left > 0 && ! feof( $stream ) ) {
+                $chunk = fread( $stream, $left ); // phpcs:ignore WordPress.WP.AlternativeFunctions -- bounded archive member read.
+                if ( false === $chunk || '' === $chunk ) {
+                    break;
+                }
+                $bytes .= $chunk;
+                $left  -= strlen( $chunk );
+            }
+        } finally {
+            fclose( $stream ); // phpcs:ignore WordPress.WP.AlternativeFunctions -- paired with the opener.
+        }
+        if ( strlen( $bytes ) > self::MAX_CONFIG_BYTES || ( null !== $size && strlen( $bytes ) !== $size ) ) {
+            return null;
+        }
+        return $bytes;
+    }
+
+    /**
+     * Whether an archived wp-config.php points at this site's database.
+     *
+     * Reads the source as text and never runs it. Only DB_NAME, DB_USER and
+     * DB_HOST are matched, each as exactly one define() with a plain quoted
+     * literal; anything else counts as a different install. The values are
+     * compared in memory and never kept.
+     *
+     * @param string $source Archived config bytes.
+     * @return bool True only when all three settings equal this site's.
+     */
+    public static function archived_config_matches_site( $source ) {
+        foreach ( array( 'DB_NAME', 'DB_USER', 'DB_HOST' ) as $name ) {
+            if ( ! defined( $name ) ) {
+                return false;
+            }
+            $call = '/\b(?i:define)\s*\(\s*([\'"])' . $name . '\1';
+            if ( 1 !== preg_match_all( $call . '/', $source ) ) {
+                return false;
+            }
+            if ( 1 !== preg_match( $call . '\s*,\s*(?:\'([^\'\\\\]*)\'|"([^"\\\\$]*)")\s*\)\s*;/', $source, $match ) ) {
+                return false;
+            }
+            $value = isset( $match[3] ) ? $match[3] : $match[2];
+            if ( (string) constant( $name ) !== $value ) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**

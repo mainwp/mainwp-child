@@ -194,6 +194,9 @@ class MainWP_Child_WP_CLI_Command extends \WP_CLI_Command { // phpcs:ignore Gene
         $result = $runner->run( $archive, $type, $confirmed, $progress, $passphrase, $bundle );
 
         if ( ! empty( $result['ok'] ) ) {
+            foreach ( isset( $result['notes'] ) ? (array) $result['notes'] : array() as $note ) {
+                \WP_CLI::warning( $note );
+            }
             \WP_CLI::success( 'Restore completed.' );
             return;
         }
@@ -202,7 +205,8 @@ class MainWP_Child_WP_CLI_Command extends \WP_CLI_Command { // phpcs:ignore Gene
             \WP_CLI::warning( 'The site was left in maintenance mode. After investigating, clear it with: rm ' . ABSPATH . '.maintenance' );
         }
 
-        $message = '' !== $result['error'] ? $result['error'] : 'The restore failed.';
+        // Restore errors are stored HTML-escaped for the Dashboard; a terminal shows the plain text.
+        $message = '' !== $result['error'] ? wp_specialchars_decode( $result['error'], ENT_QUOTES ) : 'The restore failed.';
         if ( '' !== $result['error_code'] ) {
             $message .= ' (' . $result['error_code'] . ')';
         }

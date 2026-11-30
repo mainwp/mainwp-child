@@ -56,6 +56,11 @@ class MainWP_Child_Restore_Task_Runner extends MainWP_Child_Backup_Task_Runner {
     const DESTINATION_URL_ERROR = 'The destination URLs could not be confirmed.';
 
     /**
+     * Completion note when the backup's wp-config.php was not restored.
+     */
+    const CONFIG_KEPT_NOTE = "This site's wp-config.php was kept. Custom settings from the backup's wp-config.php were not restored.";
+
+    /**
      * Swap evidence captured before terminal cleanup removes tmp tables.
      *
      * @var array|null
@@ -1950,6 +1955,7 @@ class MainWP_Child_Restore_Task_Runner extends MainWP_Child_Backup_Task_Runner {
                     'hashes'                => array( $op['file'] => isset( $hashes[ $op['file'] ] ) ? $hashes[ $op['file'] ] : '' ),
                     'verification_receipts' => $sub_state['artifact_verification'] ?? array(),
                     'extract_to'            => $this->site_root(),
+                    'check_site_config'     => true,
                     'mu_plugins_preserve'   => $sub_state['mu_plugins_preserve'],
                     'temp_owner'            => substr( hash( 'sha256', $task->task_id ), 0, 16 ),
                     'after_file_change'     => $after_change,
@@ -3595,7 +3601,8 @@ class MainWP_Child_Restore_Task_Runner extends MainWP_Child_Backup_Task_Runner {
      * @param array  $sub_state  Cursor.
      * @param string $backup_dir Scratch root.
      *
-     * @throws MainWP_Exception When destination URL verification fails on the swap path.
+     * @throws MainWP_Exception When destination URL verification fails on the swap path,
+     *                          or the site does not load after a root wp-config.php was kept or restored.
      * @return array Slice result.
      */
     protected function finish_post_restore_verify( $task, $version, $sub_state, $backup_dir ) {
@@ -3611,6 +3618,9 @@ class MainWP_Child_Restore_Task_Runner extends MainWP_Child_Backup_Task_Runner {
         if ( 'restore_db' !== $task->type && ! isset( $sub_state['cache_purge'] ) ) {
             return $this->run_page_cache_purge( $task, $version, $sub_state, $backup_dir );
         }
+
+        $part_cursor = $sub_state['file_restore']['part_cursor'] ?? array();
+        $config_kept = ! empty( $part_cursor['config_kept'] );
 
         $reconcile                 = isset( $sub_state['verification']['reconcile'] ) ? $sub_state['verification']['reconcile'] : null;
         $sub_state['verification'] = array(
@@ -3629,6 +3639,10 @@ class MainWP_Child_Restore_Task_Runner extends MainWP_Child_Backup_Task_Runner {
         }
         if ( isset( $sub_state['cache_purge'] ) ) {
             $sub_state['verification']['cache_purge'] = $sub_state['cache_purge'];
+        }
+        if ( $config_kept && empty( $part_cursor['config_replaced'] ) ) {
+            $sub_state['verification']['config_kept'] = true;
+            $sub_state['verification']['notes']       = array( self::CONFIG_KEPT_NOTE );
         }
 
         // A preserve restore keeps the live orders in place; surface how many
