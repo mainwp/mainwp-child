@@ -122,6 +122,13 @@ class MainWP_Child_Back_WP_Up { //phpcs:ignore -- NOSONAR - multi methods.
     protected $setting_data = array();
 
     /**
+     * BackWPup job ID whose download link the MainWP Dashboard asked to click.
+     *
+     * @var int
+     */
+    protected $download_click_id = 0;
+
+    /**
      * Create a public static instance of MainWP_Child_Back_WP_Up.
      *
      * @return MainWP_Child_Back_WP_Up|null
@@ -3291,16 +3298,43 @@ class MainWP_Child_Back_WP_Up { //phpcs:ignore -- NOSONAR - multi methods.
 
     /**
      * Initiate download link.
+     *
+     * Runs on admin_init. When the MainWP Dashboard opens the BackWPup backups page with a
+     * download_click_id, the auto-click script is queued for the page footer. Nothing is
+     * printed here: admin_init also runs for BackWPup's own download requests, and any
+     * output at this point is sent ahead of the archive and corrupts the download.
      */
     public function init_download_backup() {
         $page = isset( $_GET['page'] ) ? sanitize_text_field( wp_unslash( $_GET['page'] ) ) : '';  // phpcs:ignore -- NOSONAR
         if ( empty( $page ) || 'backwpupbackups' !== $page ) {
             return;
         }
+
+        // Only a scalar decimal job ID is accepted: intval() would turn download_click_id[]=7 into 1.
+        $raw_click_id      = isset( $_GET['download_click_id'] ) ? wp_unslash( $_GET['download_click_id'] ) : '';  // phpcs:ignore -- NOSONAR
+        $download_click_id = is_string( $raw_click_id ) && ctype_digit( $raw_click_id ) ? intval( $raw_click_id ) : 0;
+        if ( $download_click_id <= 0 ) {
+            return;
+        }
+
+        $this->download_click_id = $download_click_id;
+        add_action( 'admin_footer', array( $this, 'print_download_backup_script' ) );
+    }
+
+    /**
+     * Print the script that clicks the requested BackWPup download link.
+     *
+     * Hooked to admin_footer by init_download_backup(), so it is only output as part of
+     * the rendered backups page.
+     */
+    public function print_download_backup_script() {
+        if ( $this->download_click_id <= 0 ) {
+            return;
+        }
         ?>
         <script type="text/javascript">
             var dlClicked = false;
-            var download_click_id = <?php echo intval( $_GET['download_click_id'] );  // phpcs:ignore -- NOSONAR ?>;
+            var download_click_id = <?php echo intval( $this->download_click_id ); ?>;
             document.addEventListener("DOMContentLoaded", function (event) {
                 if (dlClicked === false) {
                     var downloadLink = document.querySelector(`a.backup-download-link[data-jobid="${download_click_id}"]`);
