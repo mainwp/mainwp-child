@@ -125,6 +125,27 @@ class Test_MainWP_Child_Back_WP_Up_Download_Click extends WP_UnitTestCase {
 	}
 
 	/**
+	 * A non-scalar or non-decimal download_click_id never selects a job (an array would intval() to 1).
+	 */
+	public function test_malformed_click_id_is_ignored() {
+		foreach ( array( array( '7' ), array( 'a' => '1' ), '7abc', '1.5', ' 7' ) as $click_id ) {
+			$backwpup = new Test_MainWP_Child_Back_WP_Up_Download_Click_Fixture();
+			$label    = 'download_click_id=' . wp_json_encode( $click_id );
+			$output   = $this->run_admin_init(
+				array(
+					'page'              => 'backwpupbackups',
+					'download_click_id' => $click_id,
+				),
+				$backwpup
+			);
+
+			$this->assertSame( '', $output, $label );
+			$this->assertFalse( has_action( 'admin_footer', array( $backwpup, 'print_download_backup_script' ) ), $label );
+			$this->assertSame( '', $this->run_footer( $backwpup ), $label );
+		}
+	}
+
+	/**
 	 * Other admin pages are left alone.
 	 */
 	public function test_other_pages_are_ignored() {

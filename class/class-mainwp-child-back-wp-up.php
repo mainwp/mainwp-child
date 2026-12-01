@@ -3310,7 +3310,9 @@ class MainWP_Child_Back_WP_Up { //phpcs:ignore -- NOSONAR - multi methods.
             return;
         }
 
-        $download_click_id = isset( $_GET['download_click_id'] ) ? intval( $_GET['download_click_id'] ) : 0;  // phpcs:ignore -- NOSONAR
+        // Only a scalar decimal job ID is accepted: intval() would turn download_click_id[]=7 into 1.
+        $raw_click_id      = isset( $_GET['download_click_id'] ) ? wp_unslash( $_GET['download_click_id'] ) : '';  // phpcs:ignore -- NOSONAR
+        $download_click_id = is_string( $raw_click_id ) && ctype_digit( $raw_click_id ) ? intval( $raw_click_id ) : 0;
         if ( $download_click_id <= 0 ) {
             return;
         }
