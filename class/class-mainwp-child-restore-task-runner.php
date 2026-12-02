@@ -2180,6 +2180,10 @@ class MainWP_Child_Restore_Task_Runner extends MainWP_Child_Backup_Task_Runner {
 
         $db = $sub_state['db_replay'];
 
+        if ( ! empty( $db['row_counts_ok'] ) ) {
+            return $this->finish_db_replay( $task, $version, $sub_state, $backup_dir );
+        }
+
         // WooCommerce order preservation runs once, before any replay touches
         // the live database: the gate confirms a supported store, maintenance
         // is entered, and the customers and stock the kept orders reference are
@@ -2241,17 +2245,36 @@ class MainWP_Child_Restore_Task_Runner extends MainWP_Child_Backup_Task_Runner {
             return $this->checkpoint_sub_state( $task, $version, $sub_state, $backup_dir, true );
         }
 
-        // Dump files are restore byproducts, never site content: the
-        // embedded set just replayed, and any older litter a previous
-        // full-archive restore deposited must not ride into the next
-        // backup (a stale options dump archived beside the fresh one
-        // can win extraction and silently roll the site back).
-        $this->cleanup_dump_litter();
+        $count_prefix = $db['fk_path'] ? $config['target_prefix'] : $engine->tmp_prefix( $params['restore_id'] );
+        $detail       = $this->replay_count_error( $sub_state, $count_prefix );
+        if ( '' !== $detail ) {
+            if ( $db['fk_path'] ) {
+                return $this->enter_fk_rollback( $task, $version, $sub_state, $backup_dir, $detail, MainWP_Backup_Error::ERR_RESTORE_DB_REPLAY );
+            }
+            throw new MainWP_Exception( esc_html( $detail ), null, MainWP_Backup_Error::ERR_RESTORE_DB_REPLAY ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- message escaped inline, third argument is a fixed code.
+        }
 
-        if ( $db['fk_path'] ) {
-            // In-place replay finished: leave maintenance mode and skip
-            // the swap phase entirely (the live tables already hold the
-            // restored data).
+        // A retry must know replay is complete before its input is removed or the site accepts writes.
+        $sub_state['db_replay']['row_counts_ok'] = true;
+        $checkpoint                              = $this->checkpoint_sub_state( $task, $version, $sub_state, $backup_dir, false );
+        if ( $checkpoint['yield'] || $checkpoint['abandon'] ) {
+            return $checkpoint;
+        }
+        return $this->finish_db_replay( $task, $checkpoint['version'], $sub_state, $backup_dir );
+    }
+
+    /**
+     * Complete a durably verified replay; a resumed slice can safely repeat cleanup.
+     *
+     * @param object $task Task row.
+     * @param int    $version Owned version.
+     * @param array  $sub_state Cursor.
+     * @param string $backup_dir Scratch root.
+     * @return array Slice result.
+     */
+    private function finish_db_replay( $task, $version, $sub_state, $backup_dir ) {
+        $this->cleanup_dump_litter();
+        if ( $sub_state['db_replay']['fk_path'] ) {
             $sub_state['restored_mutex'] = MainWP_Child_Backup_Mutex::raw_value();
             if ( ! isset( $sub_state['identity_preserve'] ) || ! is_array( $sub_state['identity_preserve'] ) ) {
                 return $this->enter_fk_rollback( $task, $version, $sub_state, $backup_dir, 'The restore could not preserve the site connection because its identity capture is missing. The restore was rolled back. Retry the restore.', MainWP_Backup_Error::ERR_RESTORE_DB_REPLAY );
@@ -2262,7 +2285,7 @@ class MainWP_Child_Restore_Task_Runner extends MainWP_Child_Backup_Task_Runner {
                 return $this->enter_fk_rollback( $task, $version, $sub_state, $backup_dir, $e->getMessage(), MainWP_Backup_Error::ERR_RESTORE_DB_REPLAY );
             }
             $this->flush_caches();
-            $engine->exit_maintenance();
+            $this->restore_engine()->exit_maintenance();
             return $this->jump_phase( $task, $version, $sub_state, $backup_dir, MainWP_Child_Backup_Task::PHASE_REWRITING_URLS );
         }
 
@@ -2568,6 +2591,19 @@ class MainWP_Child_Restore_Task_Runner extends MainWP_Child_Backup_Task_Runner {
                 'old_tables' => $old_tables,
             );
         } else {
+            if ( empty( $sub_state['db_replay']['row_counts_ok'] ) ) {
+                // An older worker finished replay. The staged tables can still be checked before the rename.
+                $detail = $this->replay_count_error( $sub_state, $engine->tmp_prefix( $config['restore_id'] ) );
+                if ( '' !== $detail ) {
+                    throw new MainWP_Exception( esc_html( $detail ), null, MainWP_Backup_Error::ERR_RESTORE_DB_REPLAY ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- message escaped inline, third argument is a fixed code.
+                }
+                $sub_state['db_replay']['row_counts_ok'] = true;
+                $checkpoint                              = $this->checkpoint_sub_state( $task, $version, $sub_state, $backup_dir, false );
+                if ( $checkpoint['abandon'] ) {
+                    return $checkpoint;
+                }
+                $version = $checkpoint['version'];
+            }
             $outcome = $engine->swap_tables( $stems, $config );
         }
         if ( ! $outcome['done'] ) {
@@ -3475,10 +3511,63 @@ class MainWP_Child_Restore_Task_Runner extends MainWP_Child_Backup_Task_Runner {
     }
 
     /**
-     * Verification phase: row counts, a sentinel write/read on the live
-     * options table, a page cache purge for files and full restores, and an
-     * advisory loopback. Only a pass retires the old aside tables and the
-     * scratch directory.
+     * Expected counts before identity write-back, URL rewrites, and Woo merges.
+     *
+     * @param array $sub_state Cursor.
+     * @return array Rows by table stem.
+     */
+    private function replay_expected_counts( $sub_state ) {
+        $expected = array();
+        foreach ( $sub_state['db_replay']['cursor']['tables'] ?? array() as $stem => $info ) {
+            if ( 'ok' === ( $info['status'] ?? '' ) ) {
+                $expected[ $stem ] = (int) $info['rows'];
+            }
+        }
+
+        // Action Scheduler bookkeeping and WooCommerce analytics lookups are derived data.
+        foreach ( array_keys( $expected ) as $stem ) {
+            if ( 0 === strpos( (string) $stem, 'actionscheduler_' ) ) {
+                unset( $expected[ $stem ] );
+            }
+        }
+        foreach ( array( 'wc_order_product_lookup', 'wc_order_stats', 'wc_order_tax_lookup', 'wc_order_coupon_lookup', 'wc_customer_lookup' ) as $stem ) {
+            unset( $expected[ $stem ] );
+        }
+
+        return $expected;
+    }
+
+    /**
+     * Verify counts while the replayed tables are still isolated from site writes.
+     *
+     * @param array  $sub_state Cursor.
+     * @param string $prefix Table prefix being verified.
+     * @return string Failure detail, or an empty string on success.
+     */
+    private function replay_count_error( $sub_state, $prefix ) {
+        try {
+            $counts = $this->restore_engine()->verify_row_counts( $this->replay_expected_counts( $sub_state ), $prefix );
+        } catch ( \Throwable $e ) {
+            return 'Could not verify the replayed database row counts. ' . MainWP_Backup_Error::scrub_db_credentials( $e->getMessage() );
+        }
+        return $counts['ok'] ? '' : 'Post-restore row counts do not match the replayed data. Mismatches: ' . wp_json_encode( $counts['mismatches'] );
+    }
+
+    /**
+     * Older workers saved verify_strict only after their final count succeeded.
+     *
+     * @param array $sub_state Cursor.
+     * @return bool Whether either worker recorded a successful count.
+     */
+    private function has_verified_counts( $sub_state ) {
+        if ( isset( $sub_state['verify_strict'] ) ) {
+            return $sub_state['verify_strict']['row_counts_ok'] ?? true;
+        }
+        return ! empty( $sub_state['db_replay']['row_counts_ok'] );
+    }
+
+    /**
+     * Only a successful live database check retires the old tables and scratch.
      *
      * @param object $task       Task row.
      * @param int    $version    Owned version.
@@ -3490,83 +3579,25 @@ class MainWP_Child_Restore_Task_Runner extends MainWP_Child_Backup_Task_Runner {
      * @return array Slice result.
      */
     protected function run_post_restore_verify( $task, $version, $sub_state, $backup_dir ) {
+        if ( 'restore_files' !== $task->type && ! $this->has_verified_counts( $sub_state ) ) {
+            // An upgrade crossed the old replay boundary. Live writes make a late count unreliable.
+            throw new MainWP_Exception( 'This restore resumed after a Child update without a verified database row count. Recovery data was kept. Review the site before retrying the restore.', null, MainWP_Backup_Error::ERR_RESTORE_DB_REPLAY ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- literal message and fixed code.
+        }
         if ( isset( $sub_state['verify_strict'] ) ) {
             return $this->finish_post_restore_verify( $task, $version, $sub_state, $backup_dir );
         }
 
-        $engine        = $this->restore_engine();
         $target_prefix = $this->target_prefix();
 
-        $expected = array();
-        if ( isset( $sub_state['db_replay']['cursor']['tables'] ) ) {
-            foreach ( $sub_state['db_replay']['cursor']['tables'] as $stem => $info ) {
-                if ( isset( $info['status'] ) && 'ok' === $info['status'] ) {
-                    $expected[ $stem ] = (int) $info['rows'];
-                }
-            }
-        }
-
         $identity_verify_delta = 0;
-        if ( isset( $expected['options'], $sub_state['identity_dump_count'] ) ) {
+        if ( isset( $sub_state['identity_dump_count'] ) && 'ok' === ( $sub_state['db_replay']['cursor']['tables']['options']['status'] ?? '' ) ) {
             // The request ledger grows after identity write-back; verification runs in a later request.
             $identity_verify_delta = self::identity_count( $target_prefix . 'options', ! empty( $sub_state['identity_count_urls'] ) ) - (int) $sub_state['identity_dump_count'];
-            $expected['options']  += $identity_verify_delta;
         }
 
-        foreach ( $sub_state['url_rewrite_renamed_over'] ?? array() as $table => $count ) {
-            $stem = substr( $table, strlen( $target_prefix ) );
-            if ( isset( $expected[ $stem ] ) ) {
-                $expected[ $stem ] -= (int) $count;
-            }
-        }
-
-        // A preserve restore re-inserts the kept customers into users and
-        // usermeta after the swap, so those tables hold more rows than the
-        // backup by design. Drop them from the strict row-count check; their
-        // integrity is covered by the orphan scan, not a count match. Stock is
-        // re-applied with UPDATE, so postmeta and the lookup keep their counts.
-        if ( $this->should_preserve_woo( $sub_state ) ) {
-            unset( $expected['users'], $expected['usermeta'] );
-        }
-
-        // WooCommerce's Action Scheduler writes to its log and action tables
-        // continuously through the async runner, which the restore's own
-        // loopback can wake mid-restore. Those transient bookkeeping rows are
-        // not restored content, so a count drift there is not a failed restore.
-        // Drop the actionscheduler_* tables on every path (a no-op on sites
-        // without them); the sentinel round trip remains the integrity gate.
-        foreach ( array_keys( $expected ) as $stem ) {
-            if ( 0 === strpos( (string) $stem, 'actionscheduler_' ) ) {
-                unset( $expected[ $stem ] );
-            }
-        }
-
-        // The Woo analytics lookup tables drift the same way: Action
-        // Scheduler regenerates them from the order tables on any live
-        // store, so their counts move between the dump and this check after
-        // a fully successful replay and swap. They are derived data, not
-        // restored content. The real order tables are not in this list and
-        // stay under the strict check.
-        foreach ( array( 'wc_order_product_lookup', 'wc_order_stats', 'wc_order_tax_lookup', 'wc_order_coupon_lookup', 'wc_customer_lookup' ) as $stem ) {
-            unset( $expected[ $stem ] );
-        }
-
-        // On the foreign-key path the live tables were overwritten in place,
-        // so a verification failure here is a wrong restore that must be undone
-        // from the aside snapshot (still on disk until this phase passes), not
-        // a bare failure that would discard it. The swap path keeps its old
-        // tables aside, so it fails terminally as before.
+        // The FK path overwrote live tables, so a failure rolls back from the aside snapshot; the swap path kept the old tables.
         $is_fk = ! empty( $sub_state['db_replay']['fk_path'] );
-
         do_action( 'mainwp_child_restore_checkpoint', 'before_post_swap_check', $task->task_id );
-        $counts = $engine->verify_row_counts( $expected, $target_prefix );
-        if ( ! $counts['ok'] ) {
-            $detail = 'Post-restore row counts do not match the replayed data. Mismatches: ' . wp_json_encode( $counts['mismatches'] );
-            if ( $is_fk ) {
-                return $this->enter_fk_rollback( $task, $version, $sub_state, $backup_dir, $detail, MainWP_Backup_Error::ERR_RESTORE_DB_REPLAY );
-            }
-            throw new MainWP_Exception( esc_html( $detail . ' The previous tables were kept for rollback.' ), null, MainWP_Backup_Error::ERR_RESTORE_DB_REPLAY ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- escaped inline.
-        }
 
         if ( ! $this->sentinel_round_trip( $target_prefix, $sub_state['params']['restore_id'] ) ) {
             if ( $is_fk ) {
@@ -3575,16 +3606,15 @@ class MainWP_Child_Restore_Task_Runner extends MainWP_Child_Backup_Task_Runner {
             throw new MainWP_Exception( 'The restored options table failed a write/read round trip. The previous tables were kept for rollback.', null, MainWP_Backup_Error::ERR_RESTORE_DB_REPLAY ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- internal message.
         }
 
-        // The dump was taken while its backup held the engine mutex, so the
-        // replayed options table carries that row. Drop it only now: the
-        // row-count check above compares the live table against the dump,
-        // and removing the row earlier fails a correct restore by one row.
+        // The replayed options table carries the mutex row the backup held while dumping; drop it once the restored database has passed its checks.
         MainWP_Child_Backup_Mutex::clear_after_restore( isset( $sub_state['restored_mutex'] ) ? $sub_state['restored_mutex'] : '' );
 
-        $sub_state['verify_strict'] = array( 'identity_verify_delta' => $identity_verify_delta );
+        $sub_state['verify_strict'] = array(
+            'identity_verify_delta' => $identity_verify_delta,
+            'row_counts_ok'         => true,
+        );
         if ( 'restore_db' !== $task->type ) {
-            // Cache providers write rows of their own (transients, logs), so the strict checks
-            // above must run before any purge, and the purge gets a fresh slice for its HTTP calls.
+            // Cache providers need a fresh slice for their HTTP calls.
             return $this->checkpoint_sub_state( $task, $version, $sub_state, $backup_dir, true );
         }
 
@@ -3624,7 +3654,8 @@ class MainWP_Child_Restore_Task_Runner extends MainWP_Child_Backup_Task_Runner {
 
         $reconcile                 = isset( $sub_state['verification']['reconcile'] ) ? $sub_state['verification']['reconcile'] : null;
         $sub_state['verification'] = array(
-            'row_counts_ok'              => true,
+            // Older verify_strict checkpoints already passed the post-restore count.
+            'row_counts_ok'              => $sub_state['verify_strict']['row_counts_ok'] ?? true,
             'identity_verify_delta'      => (int) $sub_state['verify_strict']['identity_verify_delta'],
             'sentinel_ok'                => true,
             'loopback_status'            => $this->loopback_status(),
@@ -4364,7 +4395,10 @@ class MainWP_Child_Restore_Task_Runner extends MainWP_Child_Backup_Task_Runner {
             if ( null !== $fence && ! $fence() ) {
                 return false;
             }
-            $this->remove_scratch_dir( $task, $backup_dir );
+            // For an unverified legacy in-place restore, scratch contains the only pre-restore database copy.
+            if ( MainWP_Child_Backup_Task::PHASE_POST_RESTORE_VERIFY !== $task->phase || empty( $sub_state['db_replay']['fk_path'] ) || $this->has_verified_counts( $sub_state ) ) {
+                $this->remove_scratch_dir( $task, $backup_dir );
+            }
         } catch ( \Throwable $cleanup_error ) {
             // Cleanup must never mask the original failure, so the error is not
             // rethrown. Record it for support instead - a failed cleanup can

@@ -46,6 +46,7 @@ class Fake_Restore_Engine extends MainWP_Backup_Db_Restore_Engine {
 	public $on_database_live = null;
 
 	public $verify_real_counts = false;
+	public $on_verify_counts;
 
 	public $replay_real_sql = false;
 
@@ -239,6 +240,9 @@ class Fake_Restore_Engine extends MainWP_Backup_Db_Restore_Engine {
 	public function verify_row_counts( $expected, $target_prefix ) {
 		$this->calls[]               = 'verify_row_counts';
 		$this->last_verify_expected = $expected;
+		if ( $this->on_verify_counts ) {
+			call_user_func( $this->on_verify_counts );
+		}
 		if ( $this->verify_real_counts ) {
 			global $wpdb;
 			$mismatches = array();
@@ -528,6 +532,7 @@ class Testable_Restore_Task_Runner extends MainWP_Child_Restore_Task_Runner {
 	public $test_slice_budget = 40;
 	public $late_verify_once = false;
 	public $pause_before_phase;
+	public $pause_after_verified_replay = false;
 	public $backup_dir_throws = false;
 	public $throw_url_rewrite = false;
 	public $throw_woo_merge = false;
@@ -593,6 +598,10 @@ class Testable_Restore_Task_Runner extends MainWP_Child_Restore_Task_Runner {
 	}
 
 	protected function checkpoint_sub_state( $task, $version, $sub_state, $backup_dir, $then_yield ) {
+		if ( $this->pause_after_verified_replay && ! empty( $sub_state['db_replay']['row_counts_ok'] ) ) {
+			$this->pause_after_verified_replay = false;
+			return parent::checkpoint_sub_state( $task, $version, $sub_state, $backup_dir, true );
+		}
 		if ( $this->config_include_checkpoint_crash && isset( $sub_state['config_include'] ) ) {
 			$this->config_include_checkpoint_crash = false;
 			return $this->slice_result( $version, true );
@@ -653,6 +662,8 @@ class Testable_Restore_Task_Runner extends MainWP_Child_Restore_Task_Runner {
 	 * @var bool
 	 */
 	public $sentinel_ok = true;
+
+	public $sentinel_checks = 0;
 
 	/**
 	 * Pinned dir.
@@ -758,6 +769,7 @@ class Testable_Restore_Task_Runner extends MainWP_Child_Restore_Task_Runner {
 	 * @return bool
 	 */
 	protected function sentinel_round_trip( $target_prefix, $restore_id ) {
+		++$this->sentinel_checks;
 		return $this->sentinel_ok;
 	}
 
@@ -2979,10 +2991,6 @@ class BackupRestoreTaskRunnerTest extends WP_UnitTestCase {
 	public function test_mwp1908_page_cache_option_writes_preserve_strict_verification( $remove_restored ) {
 		global $wpdb;
 		$purger = $this->configure_restore_cache_purger();
-		$this->assertSame( 1, $wpdb->insert( 'rt_options', array( 'option_name' => 'active_plugins', 'option_value' => 'a:0:{}' ) ) );
-		if ( $remove_restored ) {
-			$this->assertSame( 1, $wpdb->delete( 'rt_options', array( 'option_name' => 'active_plugins' ) ) );
-		}
 		// WP Rocket's purge sets a transient (two rows) besides the dispatcher's own log row.
 		$engine_calls_at_purge = null;
 		$inserted = array();
@@ -2993,16 +3001,27 @@ class BackupRestoreTaskRunnerTest extends WP_UnitTestCase {
 			}
 		};
 		$task_id = $this->make_task( 'full', array( $this->make_part_artifact(), $this->make_db_artifact() ) );
-		$task = $this->spine->get_task( $task_id );
-		$sub = $this->spine->read_sub_state( $task, $this->dir );
-		$sub['db_replay']['cursor']['tables'] = array( 'options' => array( 'status' => 'ok', 'rows' => 1 ) );
-		$this->spine->checkpoint( $task_id, (int) $task->version, array( 'phase' => MainWP_Child_Backup_Task::PHASE_POST_RESTORE_VERIFY, 'sub_state' => $sub ) );
-		$this->runner->fake_engine->verify_real_counts = true;
+		$engine = $this->runner->fake_engine;
+		$engine->tables = array( 'options' => array( 'status' => 'ok', 'rows' => 1 ) );
+		$engine->verify_real_counts = true;
+		$sub = $this->spine->read_sub_state( $this->spine->get_task( $task_id ), $this->dir );
+		$tmp_table = $engine->tmp_prefix( $sub['params']['restore_id'] ) . 'options';
+		$this->identity_fixture_tables[] = $tmp_table;
+		$this->assertNotFalse( $wpdb->query( 'CREATE TABLE `' . $tmp_table . '` LIKE `rt_options`' ) );
+		$this->assertSame( 1, $wpdb->insert( $tmp_table, array( 'option_name' => 'active_plugins', 'option_value' => 'a:0:{}' ) ) );
+		if ( $remove_restored ) {
+			$this->assertSame( 1, $wpdb->delete( $tmp_table, array( 'option_name' => 'active_plugins' ) ) );
+		}
+		$engine->on_database_live = function () use ( $wpdb, $tmp_table ) {
+			$this->assertSame( 1, $wpdb->query( 'INSERT INTO `rt_options` SELECT * FROM `' . $tmp_table . '`' ) );
+		};
 		$task = $this->drive( $task_id );
 		$this->assertSame( $remove_restored ? MainWP_Child_Backup_Task::PHASE_FAILED : MainWP_Child_Backup_Task::PHASE_COMPLETED, $task->phase );
-		$this->assertSame( 1, $this->runner->fake_engine->last_verify_expected['options'] );
+		$this->assertSame( 1, $engine->last_verify_expected['options'] );
 		$this->assertCount( $remove_restored ? 0 : 1, $purger->calls );
-		if ( ! $remove_restored ) {
+		if ( $remove_restored ) {
+			$this->assertNotContains( 'swap_tables:options', $engine->calls );
+		} else {
 			$this->assertContains( 'verify_row_counts', $engine_calls_at_purge, 'Strict checks must run before provider code.' );
 			$this->assertSame( array( 1, 1, 1 ), $inserted );
 			$sub = $this->spine->read_sub_state( $task, $this->dir );
@@ -3822,8 +3841,9 @@ class BackupRestoreTaskRunnerTest extends WP_UnitTestCase {
 			foreach ( $dump as $name => $row ) {
 				$this->assertSame( 1, $wpdb->insert( $tmp_table, array( 'option_name' => $name, 'option_value' => $row[0], 'autoload' => $row[1] ) ) );
 			}
+			$this->assertSame( 1, $wpdb->insert( $tmp_table, array( 'option_name' => 'active_plugins', 'option_value' => 'dump-plugins', 'autoload' => 'yes' ) ) );
 		}
-		// Inspect the first slice after the restored options become live, before verification.
+		// Inspect the write-back before URL rewriting can touch the restored options.
 		$task = $this->spine->get_task( $task_id );
 		for ( $slice = 0; $slice < 30 && 0 === $became_live && ! MainWP_Child_Backup_Task::is_terminal_phase( $task->phase ); ++$slice ) {
 			$task = $this->runner->advance_one_slice( $task, MainWP_Child_Backup_Task_Runner::LEASE_OWNER_DASHBOARD );
@@ -3860,8 +3880,10 @@ class BackupRestoreTaskRunnerTest extends WP_UnitTestCase {
 		foreach ( $live as $name => $row ) {
 			$this->assertSame( array( 'option_value' => $row[0], 'autoload' => $row[1] ), $wpdb->get_row( $wpdb->prepare( 'SELECT option_value, autoload FROM `rt_options` WHERE option_name = %s', $name ), ARRAY_A ), 'URL/prefix rewriting must preserve ' . $name );
 		}
-		$this->assertSame( count( $dump ) + 1 + $delta + 3, $engine->last_verify_expected['options'] );
-		$this->assertTrue( $this->spine->read_sub_state( $task, $this->dir )['verification']['row_counts_ok'] );
+		$verification = $this->spine->read_sub_state( $task, $this->dir )['verification'];
+		$this->assertSame( count( $dump ) + 1, $engine->last_verify_expected['options'] );
+		$this->assertSame( $delta + 3, $verification['identity_verify_delta'] );
+		$this->assertTrue( $verification['row_counts_ok'] );
 	}
 
 	public function test_cross_prefix_rewrite_preserves_live_and_dump_only_ledgers() {
@@ -3906,6 +3928,7 @@ class BackupRestoreTaskRunnerTest extends WP_UnitTestCase {
 			$this->assertSame( 'source-roles', $wpdb->get_var( "SELECT option_value FROM `rt_options` WHERE option_name = 'rt_user_roles'" ) );
 			$this->assertNull( $wpdb->get_var( "SELECT option_value FROM `rt_options` WHERE option_name = 'wp_user_roles'" ) );
 			$this->assertSame( array( 'rt_options' => 1 ), $this->spine->read_sub_state( $task, $this->dir )['verification']['url_rewrite_renamed_over'] );
+			$this->assertSame( 6, $engine->last_verify_expected['options'] );
 			$this->assertSame( 'wp_control ' . site_url() . '/path', $wpdb->get_var( $wpdb->prepare( 'SELECT option_value FROM `rt_options` WHERE option_name = %s', 'rewrite_control' ) ) );
 			foreach ( $expected as $name => $row ) {
 				$this->assertSame( $row, $wpdb->get_row( $wpdb->prepare( 'SELECT option_name, option_value, autoload FROM `rt_options` WHERE option_name = %s', $name ), ARRAY_A ), $name );
@@ -4007,7 +4030,8 @@ class BackupRestoreTaskRunnerTest extends WP_UnitTestCase {
 			$state = $this->spine->read_sub_state( $task, $this->dir );
 			$this->assertSame( 0, $state['url_rewrite_renamed_over']['rt_options'] ?? 0 );
 			$this->assertSame( 0, $state['verification']['url_rewrite_renamed_over']['rt_options'] ?? 0 );
-			$this->assertSame( (int) $wpdb->get_var( 'SELECT COUNT(*) FROM `rt_options`' ), $engine->last_verify_expected['options'] );
+			$this->assertSame( 1, $engine->last_verify_expected['options'] );
+			$this->assertSame( 1, (int) $wpdb->get_var( 'SELECT COUNT(*) FROM `rt_options`' ) );
 			$this->assertTrue( $state['verification']['row_counts_ok'] );
 			return;
 		}
@@ -4877,45 +4901,21 @@ class BackupRestoreTaskRunnerTest extends WP_UnitTestCase {
 			$this->assertFalse( get_option( MainWP_Child_Backup_Mutex::OPTION_NAME ) );
 		}
 		$this->assertNotContains( 'drop_old_tables', $engine->calls );
-		$this->assertNotContains( 'verify_row_counts', $engine->calls );
+		$this->assertContains( 'verify_row_counts', $engine->calls );
+		$this->assertArrayNotHasKey( 'verify_strict', $state );
 	}
 
 	public function test_terminal_failure_after_database_live_clears_captured_mutex() {
+		$this->runner->throw_url_rewrite = true;
 		foreach ( array( false, true ) as $fk ) {
-			$engine = new class() extends Fake_Restore_Engine {
-				public $on_live;
-
-				public function verify_row_counts( $expected, $target_prefix ) {
-					if ( ! empty( $this->last_replay_config['fk_path'] ) ) {
-						throw new MainWP_Exception( 'Forced verification failure', null, MainWP_Backup_Error::ERR_RESTORE_DB_REPLAY );
-					}
-					return parent::verify_row_counts( $expected, $target_prefix );
-				}
-
-				public function replay_slice( $cursor, $config, $deadline, $unclean = false ) {
-					$outcome = parent::replay_slice( $cursor, $config, $deadline, $unclean );
-					if ( $outcome['done'] && ! empty( $config['fk_path'] ) ) {
-						call_user_func( $this->on_live );
-					}
-					return $outcome;
-				}
-
-				public function swap_tables( $stems, $config ) {
-					$outcome = parent::swap_tables( $stems, $config );
-					if ( $outcome['done'] ) {
-						call_user_func( $this->on_live );
-					}
-					return $outcome;
-				}
-			};
+			$engine = new Fake_Restore_Engine();
 			$seeded = 0;
-			$engine->on_live = function () use ( &$seeded ) {
+			$engine->on_database_live = function () use ( &$seeded ) {
 				++$seeded;
 				$value = 'native|completed-backup|' . ( time() + 3600 );
 				$this->assertTrue( add_option( MainWP_Child_Backup_Mutex::OPTION_NAME, $value, '', false ) );
 				wp_cache_set( MainWP_Child_Backup_Mutex::OPTION_NAME, $value, 'options' );
 			};
-			$engine->verify_ok = false;
 			$this->runner->fake_engine = $engine;
 			$task_id = $this->make_task( 'db', array( $this->make_db_artifact( $fk ) ), $fk ? array( 'source_prefix' => 'rt_' ) : array() );
 			try {
@@ -5355,12 +5355,9 @@ class BackupRestoreTaskRunnerTest extends WP_UnitTestCase {
 	}
 
 	/**
-	 * A preserve restore drops users and usermeta from the post-restore
-	 * row-count check: the merge re-inserts the kept customers into those tables
-	 * after the swap, so they legitimately exceed the backup counts and a strict
-	 * check would fail a correct restore.
+	 * The replay count covers customer tables before the merge adds kept customers.
 	 */
-	public function test_preserve_excludes_merged_tables_from_verify() {
+	public function test_preserve_checks_customer_counts_before_merge() {
 		$this->seed_woo_tables();
 		$this->runner->fake_engine->tables = array(
 			'items'    => array( 'status' => 'ok', 'rows' => 2 ),
@@ -5373,16 +5370,12 @@ class BackupRestoreTaskRunnerTest extends WP_UnitTestCase {
 		$this->assertSame( MainWP_Child_Backup_Task::PHASE_COMPLETED, $task->phase );
 		$expected = $this->runner->fake_engine->last_verify_expected;
 		$this->assertArrayHasKey( 'items', $expected );
-		$this->assertArrayNotHasKey( 'users', $expected );
-		$this->assertArrayNotHasKey( 'usermeta', $expected );
+		$this->assertSame( 1, $expected['users'] );
+		$this->assertSame( 18, $expected['usermeta'] );
 	}
 
 	/**
-	 * WooCommerce's Action Scheduler writes to its log and action tables
-	 * continuously through the async runner, which the restore's own loopback
-	 * can wake mid-restore. Those transient bookkeeping rows are not restored
-	 * content, so a strict count check would fail a correct restore. They are
-	 * dropped from the check on every path, not only the preserve path.
+	 * Action Scheduler bookkeeping stays outside the replay count.
 	 */
 	public function test_verify_excludes_action_scheduler_tables() {
 		global $wpdb;
@@ -5405,11 +5398,7 @@ class BackupRestoreTaskRunnerTest extends WP_UnitTestCase {
 	}
 
 	/**
-	 * WooCommerce's analytics lookup tables are regenerated continuously by
-	 * Action Scheduler jobs on a live store, so their counts drift between
-	 * the dump and the post-swap check the same way the actionscheduler_*
-	 * tables do. A drift there is not a failed restore; the real order
-	 * tables stay under the strict check.
+	 * WooCommerce derives analytics lookups from the order tables.
 	 */
 	public function test_verify_excludes_woo_analytics_tables() {
 		global $wpdb;
@@ -5464,21 +5453,20 @@ class BackupRestoreTaskRunnerTest extends WP_UnitTestCase {
 		}
 		$this->assertSame( MainWP_Child_Backup_Task::PHASE_REWRITING_URLS, $task->phase );
 		$this->assertContains( 'swap_tables:options', $engine->calls );
-		$this->assertNotContains( 'verify_row_counts', $engine->calls );
+		$this->assertContains( 'verify_row_counts', $engine->calls );
+		$this->assertSame( 1, $engine->last_verify_expected['options'] );
 		$state = $this->spine->read_sub_state( $task, $this->dir );
 		$this->assertSame( 0, $state['identity_dump_count'] );
 		$this->assertSame( 1, $state['identity_preserve_delta'] );
 
 		// A later authenticated request adds a ledger row after the write-back delta is pinned.
 		$this->assertSame( 1, $wpdb->insert( 'rt_options', array( 'option_name' => 'mainwp_child_request_id_' . hash( 'sha256', 'request-after-identity-write-back' ), 'option_value' => (string) time(), 'autoload' => 'off' ) ) );
-		$old_expected = (int) $state['db_replay']['cursor']['tables']['options']['rows'] + $state['identity_preserve_delta'];
 		$actual = (int) $wpdb->get_var( 'SELECT COUNT(*) FROM `rt_options`' );
-		$this->assertSame( 2, $old_expected );
-		$this->assertSame( $old_expected + 1, $actual, 'The pinned delta would reject the new request ledger row.' );
+		$this->assertSame( 3, $actual, 'The replayed row, preserved identity, and new request must all remain.' );
 
 		$task = $this->drive( $task_id );
 		$this->assertSame( MainWP_Child_Backup_Task::PHASE_COMPLETED, $task->phase );
-		$this->assertSame( $actual, $engine->last_verify_expected['options'] );
+		$this->assertCount( 1, array_keys( $engine->calls, 'verify_row_counts', true ) );
 		$state = $this->spine->read_sub_state( $task, $this->dir );
 		$this->assertTrue( $state['verification']['row_counts_ok'] );
 		$this->assertSame( 2, $state['verification']['identity_verify_delta'] );
@@ -6370,7 +6358,7 @@ class BackupRestoreTaskRunnerTest extends WP_UnitTestCase {
 	 * there fails terminally as before, never entering the rollback phase.
 	 */
 	public function test_swap_path_verify_failure_does_not_roll_back() {
-		$this->runner->fake_engine->verify_ok = false;
+		$this->runner->sentinel_ok = false;
 
 		$task_id = $this->make_task( 'db', array( $this->make_db_artifact( false ) ) );
 		$task    = $this->drive( $task_id );
@@ -6379,7 +6367,186 @@ class BackupRestoreTaskRunnerTest extends WP_UnitTestCase {
 
 		$payload = $this->spine->status_payload( $task );
 		$this->assertSame( MainWP_Backup_Error::ERR_RESTORE_DB_REPLAY, $payload['error_code'] );
-		$this->assertNotContains( 'rollback_aside_slice', $this->runner->fake_engine->calls );
+		$calls = $this->runner->fake_engine->calls;
+		$this->assertContains( 'swap_tables:items', $calls );
+		$this->assertNotContains( 'rollback_aside_slice', $calls );
+		$this->assertNotContains( 'drop_old_tables', $calls );
+	}
+
+	public function test_fk_site_write_after_replay_does_not_roll_back() {
+		global $wpdb;
+		$engine = $this->runner->fake_engine;
+		$engine->verify_real_counts = true;
+		$engine->on_database_live = function () use ( $wpdb ) {
+			$this->assertSame( 2, $wpdb->query( 'INSERT INTO rt_items (id) VALUES (1), (2)' ) );
+		};
+		$task_id = $this->make_task( 'db', array( $this->make_db_artifact( true ) ), array( 'source_prefix' => 'rt_' ) );
+
+		$this->write_item_after_replay( $task_id );
+
+		$task = $this->drive( $task_id );
+		$this->assertSame( MainWP_Child_Backup_Task::PHASE_COMPLETED, $task->phase );
+		$this->assertNotContains( 'rollback_aside_slice', $engine->calls );
+		$this->assertTrue( $this->spine->read_sub_state( $task, $this->dir )['verification']['row_counts_ok'] );
+	}
+
+	public function test_swap_site_write_after_swap_does_not_fail_verify() {
+		$task_id = $this->make_swap_row_count_task( true );
+
+		$this->write_item_after_replay( $task_id );
+
+		$task = $this->drive( $task_id );
+		$this->assertSame( MainWP_Child_Backup_Task::PHASE_COMPLETED, $task->phase );
+		$this->assertContains( 'swap_tables:items', $this->runner->fake_engine->calls );
+		$this->assertTrue( $this->spine->read_sub_state( $task, $this->dir )['verification']['row_counts_ok'] );
+	}
+
+	public function test_fk_row_shortfall_rolls_back_before_maintenance_exit() {
+		global $wpdb;
+		$engine = $this->runner->fake_engine;
+		$engine->verify_real_counts = true;
+		$engine->on_database_live = function () use ( $wpdb ) {
+			$this->assertSame( 1, $wpdb->insert( 'rt_items', array( 'id' => 1 ) ) );
+		};
+		$task_id = $this->make_task( 'db', array( $this->make_db_artifact( true ) ), array( 'source_prefix' => 'rt_' ) );
+		$task = $this->drive( $task_id );
+
+		$this->assertSame( MainWP_Child_Backup_Task::PHASE_FAILED, $task->phase );
+		$this->assertSame( MainWP_Backup_Error::ERR_RESTORE_ROLLED_BACK, $this->spine->status_payload( $task )['error_code'] );
+		$state = $this->spine->read_sub_state( $task, $this->dir );
+		$this->assertSame( MainWP_Backup_Error::ERR_RESTORE_DB_REPLAY, $state['fk_rollback']['original_error_code'] );
+		$this->assertSame( 'Post-restore row counts do not match the replayed data. Mismatches: {"items":{"expected":2,"actual":1}}', $state['fk_rollback']['original_error'] );
+		$this->assertContains( 'rollback_aside_slice', $engine->calls );
+		$this->assertContains( 'verify_row_counts', $engine->calls );
+		$this->assertContains( 'exit_maintenance', $engine->calls );
+		$verify_index   = array_search( 'verify_row_counts', $engine->calls, true );
+		$rollback_index = array_search( 'rollback_aside_slice', $engine->calls, true );
+		$exit_index     = array_search( 'exit_maintenance', $engine->calls, true );
+		$this->assertLessThan( $rollback_index, $verify_index );
+		$this->assertLessThan( $exit_index, $rollback_index );
+	}
+
+	public function test_swap_row_shortfall_fails_before_swap() {
+		$task_id = $this->make_swap_row_count_task( false );
+		$task = $this->drive( $task_id );
+
+		$this->assertSame( MainWP_Child_Backup_Task::PHASE_FAILED, $task->phase );
+		$this->assertSame( MainWP_Backup_Error::ERR_RESTORE_DB_REPLAY, $this->spine->status_payload( $task )['error_code'] );
+		$state = $this->spine->read_sub_state( $task, $this->dir );
+		$this->assertStringContainsString( 'Post-restore row counts do not match the replayed data.', $state['error']['message'] );
+		$this->assertStringNotContainsString( 'The previous tables were kept for rollback.', $state['error']['message'] );
+		$this->assertSame( 'not_started', $this->stored_outcome( $task_id )['database'] );
+		$calls = $this->runner->fake_engine->calls;
+		$this->assertNotContains( 'swap_tables:items', $calls );
+		$this->assertContains( 'cleanup_tmp_tables', $calls );
+	}
+
+	public function test_thrown_fk_count_failure_rolls_back_before_leaving_maintenance() {
+		$engine = $this->runner->fake_engine;
+		$engine->on_verify_counts = static function () {
+			throw new \RuntimeException( 'Count query failed.' );
+		};
+		$task_id = $this->make_task( 'db', array( $this->make_db_artifact( true ) ), array( 'source_prefix' => 'rt_' ) );
+		$task = $this->drive( $task_id );
+
+		$this->assertSame( MainWP_Backup_Error::ERR_RESTORE_ROLLED_BACK, $this->spine->status_payload( $task )['error_code'] );
+		$this->assertContains( 'rollback_aside_slice', $engine->calls );
+		$this->assertLessThan( array_search( 'exit_maintenance', $engine->calls, true ), array_search( 'rollback_aside_slice', $engine->calls, true ) );
+	}
+
+	public function test_embedded_dump_survives_until_verified_replay_can_resume_without_it() {
+		$task_id = $this->make_task( 'full', array( $this->make_full_archive_with_embedded_dump() ) );
+		$dump = $this->site . '/wp-content/dbBackup-bn_items.sql.php';
+		$engine = $this->runner->fake_engine;
+		$engine->on_verify_counts = function () use ( $dump ) {
+			$this->assertFileExists( $dump );
+		};
+		$this->runner->pause_after_verified_replay = true;
+		list( $task, $sub ) = $this->advance_until( $task_id, function () { return ! $this->runner->pause_after_verified_replay; } );
+		$this->assertSame( MainWP_Child_Backup_Task::PHASE_REPLAYING_DB, $task->phase );
+		$this->assertTrue( $sub['db_replay']['row_counts_ok'] );
+		$this->assertTrue( unlink( $dump ), 'Model a stop after dump cleanup but before the next phase.' );
+		$replays = $engine->replay_calls;
+		$engine->calls = array();
+		$this->assertSame( MainWP_Child_Backup_Task::PHASE_COMPLETED, $this->drive( $task_id )->phase );
+		$this->assertSame( $replays, $engine->replay_calls );
+		$this->assertNotContains( 'verify_row_counts', $engine->calls );
+	}
+
+	public function test_legacy_unverified_swap_checks_staged_rows_before_rename() {
+		$task_id = $this->make_task( 'db', array( $this->make_db_artifact() ) );
+		list( $task, $state ) = $this->pause_outcome_task( $task_id, MainWP_Child_Backup_Task::PHASE_SWAPPING_DB );
+		unset( $state['db_replay']['row_counts_ok'] );
+		$this->assertNotFalse( $this->spine->checkpoint( $task_id, (int) $task->version, array( 'sub_state' => $state ), false, $this->dir ) );
+		$engine = $this->runner->fake_engine;
+		$engine->calls = array();
+		$engine->verify_ok = false;
+		$this->assertSame( MainWP_Child_Backup_Task::PHASE_FAILED, $this->drive( $task_id )->phase );
+		$this->assertContains( 'verify_row_counts', $engine->calls );
+		$this->assertNotContains( 'swap_tables:items', $engine->calls );
+	}
+
+	public function test_legacy_live_fk_restore_keeps_its_recovery_files() {
+		$task_id = $this->make_task( 'db', array( $this->make_db_artifact( true ) ), array( 'source_prefix' => 'rt_' ) );
+		list( $task, $state ) = $this->pause_outcome_task( $task_id, MainWP_Child_Backup_Task::PHASE_POST_RESTORE_VERIFY );
+		unset( $state['db_replay']['row_counts_ok'] );
+		$this->assertNotFalse( $this->spine->checkpoint( $task_id, (int) $task->version, array( 'sub_state' => $state ), false, $this->dir ) );
+		$scratch = $this->runner->scratch_dir( $task_id, $this->dir );
+		$this->assertDirectoryExists( $scratch );
+		$engine = $this->runner->fake_engine;
+		$engine->calls = array();
+		$failed = $this->drive( $task_id );
+		$this->assertSame( MainWP_Child_Backup_Task::PHASE_FAILED, $failed->phase );
+		$this->assertSame( MainWP_Backup_Error::ERR_RESTORE_DB_REPLAY, $this->spine->status_payload( $failed )['error_code'] );
+		$this->assertDirectoryExists( $scratch );
+		$this->assertNotContains( 'drop_old_tables', $engine->calls );
+		$this->assertNotContains( 'rollback_aside_slice', $engine->calls );
+	}
+
+	public function test_legacy_strict_checkpoint_still_completes() {
+		$task_id = $this->make_task( 'db', array( $this->make_db_artifact() ) );
+		list( $task, $state ) = $this->pause_outcome_task( $task_id, MainWP_Child_Backup_Task::PHASE_POST_RESTORE_VERIFY );
+		unset( $state['db_replay']['row_counts_ok'] );
+		$state['verify_strict'] = array( 'identity_verify_delta' => 0 );
+		$this->assertNotFalse( $this->spine->checkpoint( $task_id, (int) $task->version, array( 'sub_state' => $state ), false, $this->dir ) );
+		$engine = $this->runner->fake_engine;
+		$engine->calls = array();
+		$this->assertSame( MainWP_Child_Backup_Task::PHASE_COMPLETED, $this->drive( $task_id )->phase );
+		$this->assertNotContains( 'verify_row_counts', $engine->calls );
+		$this->assertContains( 'drop_old_tables', $engine->calls );
+	}
+
+	private function make_swap_row_count_task( $complete ) {
+		global $wpdb;
+		$engine = $this->runner->fake_engine;
+		$engine->verify_real_counts = true;
+		$task_id = $this->make_task( 'db', array( $this->make_db_artifact() ) );
+		$engine->calls = array();
+		$state = $this->spine->read_sub_state( $this->spine->get_task( $task_id ), $this->dir );
+		$tmp_table = $engine->tmp_prefix( $state['params']['restore_id'] ) . 'items';
+		$this->identity_fixture_tables[] = $tmp_table;
+		$this->assertNotFalse( $wpdb->query( 'CREATE TABLE `' . $tmp_table . '` LIKE `rt_items`' ) );
+		$this->assertSame( 1, $wpdb->insert( $tmp_table, array( 'id' => 1 ) ) );
+		if ( $complete ) {
+			$this->assertSame( 1, $wpdb->insert( $tmp_table, array( 'id' => 2 ) ) );
+		}
+		$engine->on_database_live = function () use ( $wpdb, $tmp_table, $complete ) {
+			$this->assertSame( $complete ? 2 : 1, $wpdb->query( 'INSERT INTO `rt_items` SELECT * FROM `' . $tmp_table . '`' ) );
+		};
+		return $task_id;
+	}
+
+	private function write_item_after_replay( $task_id ) {
+		global $wpdb;
+		$this->runner->yield_before_url_rewrite = true;
+		$task = $this->spine->get_task( $task_id );
+		for ( $slice = 0; $slice < 30 && $this->runner->yield_before_url_rewrite && ! MainWP_Child_Backup_Task::is_terminal_phase( $task->phase ); ++$slice ) {
+			$task = $this->runner->advance_one_slice( $task, MainWP_Child_Backup_Task_Runner::LEASE_OWNER_DASHBOARD );
+		}
+		$this->assertSame( MainWP_Child_Backup_Task::PHASE_REWRITING_URLS, $task->phase );
+		$this->assertFalse( $this->runner->yield_before_url_rewrite );
+		$this->assertContains( 'exit_maintenance', $this->runner->fake_engine->calls );
+		$this->assertSame( 1, $wpdb->insert( 'rt_items', array( 'id' => 3 ) ) );
 	}
 
 	/**
@@ -8116,7 +8283,7 @@ class BackupRestoreTaskRunnerTest extends WP_UnitTestCase {
 		$this->assertFileDoesNotExist( $this->site . '/stale.txt' );
 
 		$calls = $this->runner->fake_engine->calls;
-		$this->assertContains( 'verify_row_counts', $calls );
+		$this->assertNotContains( 'verify_row_counts', $calls );
 		foreach ( $calls as $call ) {
 			$this->assertStringNotContainsString( 'replay_slice', $call );
 			$this->assertStringNotContainsString( 'swap_tables', $call );
@@ -9675,7 +9842,7 @@ class BackupRestoreTaskRunnerTest extends WP_UnitTestCase {
 		$this->set_outcome_cursor( $id, 'merge' === $failure ? 'merge_woo' : ( 'rewrite' === $failure ? 'rewriting_urls' : 'verify_site' ), array( 'old_tables' => array( 'rt_dump_sweep_old' ) ) );
 		$this->runner->throw_url_rewrite = 'rewrite' === $failure;
 		$this->runner->throw_woo_merge = 'merge' === $failure;
-		$this->runner->fake_engine->verify_ok = 'counts' !== $failure;
+		$this->runner->sentinel_ok = 'sentinel' !== $failure;
 		$listener = static function ( $point ) use ( $failure ) {
 			if ( 'listener' === $failure && 'before_post_swap_check' === $point ) {
 				throw new MainWP_Exception( 'post check fixture failed', null, MainWP_Backup_Error::ERR_RESTORE_DB_REPLAY );
@@ -9694,7 +9861,7 @@ class BackupRestoreTaskRunnerTest extends WP_UnitTestCase {
 	}
 
 	public static function outcome_post_swap_failures() {
-		return array( 'rewrite' => array( 'rewrite' ), 'merge' => array( 'merge' ), 'counts' => array( 'counts' ), 'listener' => array( 'listener' ) );
+		return array( 'rewrite' => array( 'rewrite' ), 'merge' => array( 'merge' ), 'sentinel' => array( 'sentinel' ), 'listener' => array( 'listener' ) );
 	}
 
 
@@ -9995,7 +10162,8 @@ class BackupRestoreTaskRunnerTest extends WP_UnitTestCase {
 				$this->assertContains( 'exit_maintenance', $this->runner->fake_engine->calls );
 			}
 			if ( 'before_post_swap_check' === $point ) {
-				$this->assertNotContains( 'verify_row_counts', $this->runner->fake_engine->calls );
+				$this->assertContains( 'verify_row_counts', $this->runner->fake_engine->calls );
+				$this->assertSame( 0, $this->runner->sentinel_checks );
 			}
 		};
 		add_action( 'mainwp_child_restore_checkpoint', $listener, 10, 2 );
@@ -10009,6 +10177,7 @@ class BackupRestoreTaskRunnerTest extends WP_UnitTestCase {
 			remove_action( 'mainwp_child_restore_checkpoint', $listener, 10 );
 		}
 		$this->assertSame( array( 'after_first_file_change', 'after_swap_commit', 'before_post_swap_check' ), array_column( $seen, 0 ) );
+		$this->assertSame( 1, $this->runner->sentinel_checks );
 	}
 
 	public function test_outcome_tombstone_delete_is_a_drill_checkpoint() {
