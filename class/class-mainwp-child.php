@@ -36,7 +36,7 @@ class MainWP_Child {
      *
      * @var string MainWP Child plugin version.
      */
-    public static $version = '6.5'; // NOSONAR - not IP.
+    public static $version = '6.5.1'; // NOSONAR - not IP.
 
     /**
      * Private variable containing the latest MainWP Child update version.
@@ -243,8 +243,10 @@ class MainWP_Child {
             MainWP_Child_Plugins_Check::instance();
             MainWP_Child_Themes_Check::instance();
 
-            // Normalize BackWPup cron args early to avoid PHP 8 named-parameter fatals.
-            MainWP_Child_Back_WP_Up::migrate_backwpup_cron_args();
+            // Normalize active BackWPup jobs early to avoid PHP 8 named-parameter fatals.
+            if ( '' !== MainWP_Helper::get_active_backwpup_file() ) {
+                MainWP_Child_Back_WP_Up::migrate_backwpup_cron_args();
+            }
             $mainwp_child_run = filter_input( INPUT_GET, 'mainwp_child_run', FILTER_SANITIZE_FULL_SPECIAL_CHARS );
             if ( ! empty( $mainwp_child_run ) ) {
                 add_action( 'init', array( MainWP_Utility::class, 'cron_active' ), PHP_INT_MAX );
@@ -706,11 +708,20 @@ class MainWP_Child {
         MainWP_Child_Branding::instance()->branding_init();
         MainWP_Client_Report::instance()->creport_init();
         MainWP_Child_IThemes_Security::instance()->ithemes_init();
-        MainWP_Child_Updraft_Plus_Backups::instance()->updraftplus_init();
+        if ( defined( 'UPDRAFTPLUS_DIR' ) && is_plugin_active( 'updraftplus/updraftplus.php' ) ) {
+            MainWP_Child_Updraft_Plus_Backups::instance()->updraftplus_init();
+        } elseif ( MainWP_Helper::has_updraftplus_premium_addons() ) {
+            // Keep package protection for installed Premium copies that are inactive.
+            MainWP_Child_Updraft_Plus_Backups::register_premium_update_guards();
+        }
         MainWP_Child_Back_Up_WordPress::instance()->init();
         MainWP_Child_WP_Rocket::instance()->init();
-        MainWP_Child_Back_WP_Up::instance()->init();
-        MainWP_Child_Back_Up_Buddy::instance();
+        if ( '' !== MainWP_Helper::get_active_backwpup_file() ) {
+            MainWP_Child_Back_WP_Up::instance()->init();
+        }
+        if ( class_exists( '\pb_backupbuddy' ) ) {
+            MainWP_Child_Back_Up_Buddy::instance();
+        }
         MainWP_Child_Wordfence::instance()->wordfence_init();
         MainWP_Child_Timecapsule::instance()->init();
         MainWP_Child_Staging::instance()->init();

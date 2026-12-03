@@ -472,4 +472,97 @@ PHP;
 		$this->assertSame( 2, $task->version );
 	}
 
+	public function test_run_returns_completion_notes_only_on_success() {
+		$this->write_zip_fixture( 'noted.zip' );
+		$note         = "This site's wp-config.php was kept. Custom settings from the backup's wp-config.php were not restored.";
+		$engine       = new Fake_CLI_Restore_Engine();
+		$engine->rows = array( $this->row( 'completed', 2, array( 'verification' => array( 'config_kept' => true, 'notes' => array( $note, array( 'not text' ) ) ) ) ) );
+		$result       = $this->make_runner( $engine )->run( 'noted.zip', 'full', true );
+		$this->assertTrue( $result['ok'] );
+		$this->assertSame( array( $note ), $result['notes'] );
+
+		$engine       = new Fake_CLI_Restore_Engine();
+		$engine->rows = array( $this->row( 'completed', 2 ) );
+		$this->assertSame( array(), $this->make_runner( $engine )->run( 'noted.zip', 'full', true )['notes'] );
+	}
+
+	public function test_command_prints_notes_before_success() {
+		$script = <<<'PHP'
+namespace {
+	define( 'ABSPATH', '/' );
+	define( 'WP_CLI', true );
+	class WP_CLI_Command {}
+	class WP_CLI {
+		public static $lines = array();
+		public static function warning( $message ) { self::$lines[] = 'warning: ' . $message; }
+		public static function log( $message ) {}
+		public static function success( $message ) { self::$lines[] = 'success: ' . $message; }
+		public static function error( $message ) { self::$lines[] = 'error: ' . $message; }
+	}
+	function WP_Filesystem() {}
+}
+namespace MainWP\Child {
+	class MainWP_Child_Restore_Task_Runner { public static function instance() { return new self(); } }
+	class MainWP_Child_Backup_Task { public static function instance() { return new self(); } }
+	class MainWP_Child_CLI_Restore_Runner {
+		public function __construct( $runner, $spine ) {}
+		public function run( $archive, $type, $confirmed, $progress, $passphrase, $bundle ) {
+			return array( 'ok' => true, 'notes' => array( 'Kept note.' ) );
+		}
+	}
+}
+namespace {
+	require COMMAND_FILE;
+	$command = new \MainWP\Child\MainWP_Child_WP_CLI_Command();
+	$command->backup( array( 'restore', 'backup.zip' ), array( 'type' => 'files' ) );
+	echo json_encode( WP_CLI::$lines );
+}
+PHP;
+		$script = str_replace( 'COMMAND_FILE', var_export( dirname( __DIR__ ) . '/class/class-mainwp-child-wp-cli-command.php', true ), $script );
+		$output = array();
+		$status = null;
+		exec( escapeshellarg( PHP_BINARY ) . ' -r ' . escapeshellarg( $script ), $output, $status );
+		$this->assertSame( 0, $status );
+		$this->assertSame( array( 'warning: Kept note.', 'success: Restore completed.' ), json_decode( implode( "\n", $output ), true ) );
+	}
+	public function test_command_prints_errors_as_plain_text() {
+		$script = <<<'PHP'
+namespace {
+	define( 'ABSPATH', '/' );
+	define( 'WP_CLI', true );
+	class WP_CLI_Command {}
+	class WP_CLI {
+		public static $lines = array();
+		public static function warning( $message ) { self::$lines[] = 'warning: ' . $message; }
+		public static function log( $message ) {}
+		public static function success( $message ) { self::$lines[] = 'success: ' . $message; }
+		public static function error( $message ) { self::$lines[] = 'error: ' . $message; }
+	}
+	function WP_Filesystem() {}
+	function wp_specialchars_decode( $text, $quotes ) { return htmlspecialchars_decode( $text, $quotes ); }
+}
+namespace MainWP\Child {
+	class MainWP_Child_Restore_Task_Runner { public static function instance() { return new self(); } }
+	class MainWP_Child_Backup_Task { public static function instance() { return new self(); } }
+	class MainWP_Child_CLI_Restore_Runner {
+		public function __construct( $runner, $spine ) {}
+		public function run( $archive, $type, $confirmed, $progress, $passphrase, $bundle ) {
+			return array( 'ok' => false, 'error' => 'The site&#039;s check failed.', 'error_code' => 'mainwp_restore_site_check', 'maintenance_left' => false );
+		}
+	}
+}
+namespace {
+	require COMMAND_FILE;
+	$command = new \MainWP\Child\MainWP_Child_WP_CLI_Command();
+	$command->backup( array( 'restore', 'backup.zip' ), array( 'type' => 'files' ) );
+	echo json_encode( WP_CLI::$lines );
+}
+PHP;
+		$script = str_replace( 'COMMAND_FILE', var_export( dirname( __DIR__ ) . '/class/class-mainwp-child-wp-cli-command.php', true ), $script );
+		$output = array();
+		$status = null;
+		exec( escapeshellarg( PHP_BINARY ) . ' -r ' . escapeshellarg( $script ), $output, $status );
+		$this->assertSame( 0, $status );
+		$this->assertSame( array( "error: The site's check failed. (mainwp_restore_site_check)" ), json_decode( implode( "\n", $output ), true ) );
+	}
 }

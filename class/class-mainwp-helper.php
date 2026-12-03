@@ -1314,6 +1314,37 @@ class MainWP_Helper { //phpcs:ignore -- NOSONAR - multi methods.
 
 
     /**
+     * Find the main file of the active BackWPup companion plugin.
+     *
+     * @return string Absolute path, or an empty string when neither edition is active and available.
+     */
+    public static function get_active_backwpup_file() {
+        $plugin_dir = trailingslashit( WP_PLUGIN_DIR );
+
+        foreach ( array( 'backwpup-pro/backwpup.php', 'backwpup/backwpup.php' ) as $plugin ) {
+            $file = $plugin_dir . $plugin;
+            if ( is_plugin_active( $plugin ) && file_exists( $file ) ) {
+                return $file;
+            }
+        }
+
+        return '';
+    }
+
+    /**
+     * Check for UpdraftPlus Premium add-ons, including in inactive installations.
+     *
+     * @return bool Whether a Premium installation is present.
+     */
+    public static function has_updraftplus_premium_addons() {
+        if ( defined( 'UPDRAFTPLUS_DIR' ) && is_dir( trailingslashit( UPDRAFTPLUS_DIR ) . 'udaddons' ) ) {
+            return true;
+        }
+
+        return defined( 'WP_PLUGIN_DIR' ) && is_dir( WP_PLUGIN_DIR . '/updraftplus/udaddons' );
+    }
+
+    /**
      * Method check_files_exists()
      *
      * Check if a certain files exist.

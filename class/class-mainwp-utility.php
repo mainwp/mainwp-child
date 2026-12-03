@@ -1651,7 +1651,20 @@ class MainWP_Utility { //phpcs:ignore -- NOSONAR - multi methods.
             return false;
         }
 
-        return get_option( 'mainwp_lasttime_backup_' . $by, 0 );
+        $lasttime = get_option( 'mainwp_lasttime_backup_' . $by, 0 );
+        if ( 'updraftplus' === $by && empty( $lasttime ) && class_exists( '\UpdraftPlus_Options' ) ) {
+            $backup = \UpdraftPlus_Options::get_updraft_option( 'updraft_last_backup' );
+            // Rescanned archive history alone does not establish a successful backup.
+            if ( is_array( $backup ) && ! empty( $backup['success'] ) && isset( $backup['backup_time'] ) && is_numeric( $backup['backup_time'] ) ) {
+                $backup_time = (int) $backup['backup_time'];
+                if ( $backup_time > 0 && $backup_time <= time() ) {
+                    static::update_lasttime_backup( $by, $backup_time );
+                    $lasttime = get_option( 'mainwp_lasttime_backup_' . $by, 0 );
+                }
+            }
+        }
+
+        return $lasttime;
     }
 
     /**

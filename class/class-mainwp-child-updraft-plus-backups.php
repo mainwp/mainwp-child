@@ -113,7 +113,7 @@ class MainWP_Child_Updraft_Plus_Backups { //phpcs:ignore -- NOSONAR - multi meth
      */
     public static function protect_premium_update( $transient ) {
 
-        if ( ! is_object( $transient ) || empty( $transient->response[ self::PLUGIN_UPDRAFTPLUS_SLUG ] ) || ! self::has_premium_addons() ) {
+        if ( ! is_object( $transient ) || empty( $transient->response[ self::PLUGIN_UPDRAFTPLUS_SLUG ] ) || ! MainWP_Helper::has_updraftplus_premium_addons() ) {
             return $transient;
         }
 
@@ -138,7 +138,7 @@ class MainWP_Child_Updraft_Plus_Backups { //phpcs:ignore -- NOSONAR - multi meth
      * @return mixed Download result or WP_Error when the package is unsafe.
      */
     public static function protect_premium_package( $reply, $package, $upgrader, $hook_extra = array() ) { // phpcs:ignore -- NOSONAR - complex.
-        if ( ! self::has_premium_addons() || ! self::is_wordpress_org_package( $package ) || ! self::is_updraftplus_upgrade_item( $upgrader, $hook_extra ) ) {
+        if ( ! MainWP_Helper::has_updraftplus_premium_addons() || ! self::is_wordpress_org_package( $package ) || ! self::is_updraftplus_upgrade_item( $upgrader, $hook_extra ) ) {
             return $reply;
         }
 
@@ -146,31 +146,6 @@ class MainWP_Child_Updraft_Plus_Backups { //phpcs:ignore -- NOSONAR - multi meth
             'mainwp_updraftplus_premium_package_blocked',
             __( 'The WordPress.org UpdraftPlus package was blocked because a Premium installation is present.', 'mainwp-child' )
         );
-    }
-
-    /**
-     * Whether the installed UpdraftPlus copy contains Premium add-ons.
-     *
-     * @return bool
-     */
-    private static function has_premium_addons() {
-        $updraftplus_dirs = array();
-
-        if ( defined( 'UPDRAFTPLUS_DIR' ) ) {
-            $updraftplus_dirs[] = UPDRAFTPLUS_DIR;
-        }
-
-        if ( defined( 'WP_PLUGIN_DIR' ) ) {
-            $updraftplus_dirs[] = WP_PLUGIN_DIR . '/' . dirname( self::PLUGIN_UPDRAFTPLUS_SLUG );
-        }
-
-        foreach ( array_unique( $updraftplus_dirs ) as $updraftplus_dir ) {
-            if ( is_dir( trailingslashit( $updraftplus_dir ) . 'udaddons' ) ) {
-                return true;
-            }
-        }
-
-        return false;
     }
 
     /**

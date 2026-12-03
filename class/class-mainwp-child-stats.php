@@ -905,35 +905,28 @@ class MainWP_Child_Stats { //phpcs:ignore -- NOSONAR - multi methods.
         wp_update_plugins();
         include_once ABSPATH . '/wp-admin/includes/plugin.php'; // NOSONAR -- WP compatible.
 
-        $get_compatible_info = function_exists( 'is_php_version_compatible' ) ? true : false;
-
         $plugin_updates = get_plugin_updates();
         if ( is_array( $plugin_updates ) ) {
 
             foreach ( $plugin_updates as $slug => $plugin_update ) {
-                if ( in_array( $plugin_update->Name, $premiumPlugins ) ) {
+                if ( ! is_object( $plugin_update ) ) {
                     continue;
                 }
 
                 // Fixes incorrect info.
-                if ( ! property_exists( $plugin_update, 'update' ) || ! property_exists( $plugin_update->update, 'new_version' ) || empty( $plugin_update->update->new_version ) ) {
+                if (
+                    ! isset( $plugin_update->update ) ||
+                    ! is_object( $plugin_update->update ) ||
+                    empty( $plugin_update->update->new_version )
+                ) {
                     continue;
                 }
-                $plugin_update->active = is_plugin_active( $slug ) ? 1 : 0;
 
-                if ( $get_compatible_info && file_exists( WP_PLUGIN_DIR . '/' . $slug ) ) {
-                    $plugin_data = array(
-                        'requires'     => '',
-                        'requires_php' => '',
-                    );
-
-                    $plugin_data = array_merge( $plugin_data, get_plugin_data( WP_PLUGIN_DIR . '/' . $slug ) );
-
-                    $plugin_data['requires']       = ! empty( $plugin_data['RequiresWP'] ) ? $plugin_data['RequiresWP'] : $plugin_data['requires'];
-                    $plugin_data['requires_php']   = ! empty( $plugin_data['RequiresPHP'] ) ? $plugin_data['RequiresPHP'] : $plugin_data['requires_php'];
-                    $plugin_update->wp_compatible  = is_wp_version_compatible( $plugin_data['requires'] );
-                    $plugin_update->php_compatible = is_php_version_compatible( $plugin_data['requires_php'] );
+                if ( in_array( $plugin_update->Name, $premiumPlugins, true ) ) {
+                    continue;
                 }
+
+                $plugin_update->active = is_plugin_active( $slug ) ? 1 : 0;
 
                 $results[ $slug ] = $plugin_update;
             }
@@ -948,6 +941,9 @@ class MainWP_Child_Stats { //phpcs:ignore -- NOSONAR - multi methods.
         if ( is_array( $cached_plugins_update ) && ( count( $cached_plugins_update ) > 0 ) ) {
             $installed_plugins = function_exists( 'get_plugins' ) ? get_plugins() : array();
             foreach ( $cached_plugins_update as $slug => $plugin_update ) {
+                if ( ! is_object( $plugin_update ) ) {
+                    continue;
+                }
 
                 // Fixes incorrect info.
                 $new_version = '';
@@ -970,6 +966,24 @@ class MainWP_Child_Stats { //phpcs:ignore -- NOSONAR - multi methods.
                     $plugin_update->active = is_plugin_active( $slug ) ? 1 : 0;
                     $results[ $slug ]      = $plugin_update;
                 }
+            }
+        }
+
+        if (
+            function_exists( 'is_php_version_compatible' ) &&
+            function_exists( 'is_wp_version_compatible' ) &&
+            ! empty( $results )
+        ) {
+            // Calculate compatibility for every final update offer.
+            foreach ( $results as $plugin_file => $plugin_update ) {
+                $update = isset( $plugin_update->update ) && is_object( $plugin_update->update )
+                    ? $plugin_update->update
+                    : $plugin_update;
+
+                $compatibility = MainWP_Child_Updates::get_plugin_update_compatibility( $update );
+
+                $plugin_update->php_compatible = $compatibility['php_compatible'];
+                $plugin_update->wp_compatible  = $compatibility['wp_compatible'];
             }
         }
 
@@ -1598,6 +1612,31 @@ class MainWP_Child_Stats { //phpcs:ignore -- NOSONAR - multi methods.
 
             if ( ! $get_it ) {
                 continue;
+            }
+
+            if (
+                function_exists( 'is_php_version_compatible' ) &&
+                function_exists( 'is_wp_version_compatible' )
+            ) {
+                $plugin_data = array(
+                    'requires'     => '',
+                    'requires_php' => '',
+                );
+
+                $plugin_base_dir = ! empty( $out['mu'] ) ? WPMU_PLUGIN_DIR : WP_PLUGIN_DIR;
+                if ( ! empty( $out['slug'] ) && file_exists( $plugin_base_dir . '/' . $out['slug'] ) ) {
+                    $data = get_plugin_data( $plugin_base_dir . '/' . $out['slug'] );
+                    if ( is_array( $data ) ) {
+                        $plugin_data = array_merge( $plugin_data, $data );
+                    }
+                }
+
+                // Check for headers in the plugin's PHP file, give precedence to the plugin headers.
+                $plugin_data['requires']     = ! empty( $plugin_data['RequiresWP'] ) ? $plugin_data['RequiresWP'] : $plugin_data['requires'];
+                $plugin_data['requires_php'] = ! empty( $plugin_data['RequiresPHP'] ) ? $plugin_data['RequiresPHP'] : $plugin_data['requires_php'];
+
+                $out['installed_wp_compatible']  = is_wp_version_compatible( $plugin_data['requires'] );
+                $out['installed_php_compatible'] = is_php_version_compatible( $plugin_data['requires_php'] );
             }
 
             $results[] = $out;
