@@ -846,6 +846,8 @@ class MainWP_Child_Backup_Task_Runner { // phpcs:ignore Generic.Classes.OpeningB
         try {
             $params = isset( $sub_state['params'] ) && is_array( $sub_state['params'] ) ? $sub_state['params'] : array();
 
+            $gzip_checkpoint = '.tar.gz' === $this->resolve_archive_extension( $params['ext'] ?? 'zip' );
+
             if ( empty( $sub_state['archive_done'] ) ) {
                 if ( empty( $sub_state['archive_file'] ) ) {
                     $name      = isset( $params['file'] ) && '' !== $params['file'] ? $params['file'] . '-' : '';
@@ -858,6 +860,9 @@ class MainWP_Child_Backup_Task_Runner { // phpcs:ignore Generic.Classes.OpeningB
                 // Persist the archive name before any engine work, so a killed
                 // slice resumes the same file instead of starting a second one.
                 $sub_state['archive_started'] = true;
+                if ( $gzip_checkpoint && ! isset( $sub_state['gzip_checkpoint'] ) ) {
+                    $sub_state['gzip_checkpoint'] = array();
+                }
 
                 $result = $this->checkpoint_sub_state( $task, $version, $sub_state, $backup_dir, false );
                 if ( $result['abandon'] ) {
@@ -872,6 +877,7 @@ class MainWP_Child_Backup_Task_Runner { // phpcs:ignore Generic.Classes.OpeningB
                 }
                 // A newly readable failed source would break tar's match against the next archived entry.
                 $backup->set_failed_add_skips( $append ? ( $sub_state['failed_add_paths'] ?? array() ) : array() );
+                $backup->set_gzip_checkpoint( $gzip_checkpoint ? $sub_state['gzip_checkpoint'] : null );
                 try {
                     $res = $this->run_file_archiver(
                         $params,
@@ -888,6 +894,10 @@ class MainWP_Child_Backup_Task_Runner { // phpcs:ignore Generic.Classes.OpeningB
                     unset( $e );
                     $archive_yielded = true;
                 } finally {
+                    if ( $gzip_checkpoint && null !== $backup->get_gzip_checkpoint() ) {
+                        $sub_state['gzip_checkpoint'] = $backup->get_gzip_checkpoint();
+                    }
+                    $backup->set_gzip_checkpoint( null );
                     $backup->set_failed_add_skips( array() );
                     $fresh_failures = $backup->get_failed_add_paths();
                     $root           = $this->site_root();
@@ -920,17 +930,28 @@ class MainWP_Child_Backup_Task_Runner { // phpcs:ignore Generic.Classes.OpeningB
                     'file' => $res['file'],
                     'size' => $archive_size,
                 );
-                unset( $sub_state['db_files'] );
+                if ( ! $gzip_checkpoint ) {
+                    unset( $sub_state['db_files'] );
+                }
 
                 // Persist archive_done before the manifest walk so a walk that
                 // yields never re-enters the archiver - a zip would delete and
                 // rebuild the finished archive on re-entry.
                 $sub_state['archive_done'] = true;
-                $result                    = $this->checkpoint_sub_state( $task, $version, $sub_state, $backup_dir, false );
+                unset( $sub_state['gzip_checkpoint'] );
+                $result = $this->checkpoint_sub_state( $task, $version, $sub_state, $backup_dir, false );
                 if ( $result['abandon'] ) {
                     return $result;
                 }
                 $version = $result['version'];
+            }
+
+            if ( $gzip_checkpoint && ! empty( $sub_state['db_files'] ) ) {
+                // Keep dumps replayable until archive_done has reached the task row.
+                foreach ( $sub_state['db_files'] as $db_file ) {
+                    wp_delete_file( rtrim( $backup_dir, '/' ) . '/' . basename( $db_file ) );
+                }
+                unset( $sub_state['db_files'] );
             }
 
             if ( ! empty( $params['emit_manifest'] ) && empty( $sub_state['walk_done'] ) ) {
@@ -1988,18 +2009,26 @@ class MainWP_Child_Backup_Task_Runner { // phpcs:ignore Generic.Classes.OpeningB
             $serialized = wp_json_encode( $sub_state ); // Sidecar write failed - keep state inline as a best effort.
         }
 
+        $fields = array(
+            'phase'     => $next,
+            'sub_state' => $serialized,
+        );
+        if ( ! MainWP_Child_Backup_Task::is_restore_type( $task->type ) ) {
+            $fields['resume_count'] = 0;
+        }
         $new_version = $spine->checkpoint(
             $task->task_id,
             $version,
-            array(
-                'phase'     => $next,
-                'sub_state' => $serialized,
-            ),
+            $fields,
             false,
             $backup_dir
         );
         if ( false === $new_version ) {
             return $this->slice_result( $version, true, true );
+        }
+
+        if ( ! MainWP_Child_Backup_Task::is_restore_type( $task->type ) ) {
+            $spine->refresh_wall_clock( $task->task_id, MainWP_Child_Backup_Task::WALL_CLOCK_WINDOW_SECONDS );
         }
 
         if ( MainWP_Child_Backup_Task::is_terminal_phase( $next ) ) {
@@ -2056,24 +2085,110 @@ class MainWP_Child_Backup_Task_Runner { // phpcs:ignore Generic.Classes.OpeningB
      * @return array Slice result.
      */
     protected function checkpoint_sub_state( $task, $version, $sub_state, $backup_dir, $then_yield ) {
-        $spine      = MainWP_Child_Backup_Task::instance();
+        $spine    = MainWP_Child_Backup_Task::instance();
+        $restore  = MainWP_Child_Backup_Task::is_restore_type( $task->type );
+        $previous = $restore ? null : $spine->get_task( $task->task_id );
+        if ( ! $restore && ( null === $previous || (int) $previous->version !== (int) $version ) ) {
+            return $this->slice_result( $version, true, true );
+        }
         $sub_state  = $this->stamp_progress( $task, $sub_state, $backup_dir );
+        $before     = $restore ? null : $spine->read_sub_state( $previous, $backup_dir );
+        $progress   = is_array( $before ) && $this->backup_made_progress( $before, $sub_state );
         $serialized = $spine->write_sub_state( $task->task_id, $sub_state, $backup_dir, $version );
         if ( false === $serialized ) {
             $serialized = wp_json_encode( $sub_state );
         }
 
-        $new_version = $spine->checkpoint( $task->task_id, $version, array( 'sub_state' => $serialized ) );
+        $fields = array( 'sub_state' => $serialized );
+        if ( $progress ) {
+            $fields['resume_count'] = 0;
+        }
+        $new_version = $spine->checkpoint( $task->task_id, $version, $fields );
         if ( false === $new_version ) {
             return $this->slice_result( $version, true, true );
         }
 
-        // Real progress just landed - slide the wall-clock horizon forward so a
-        // large backup that is actively advancing is never failed for taking a
-        // while. A genuinely stuck task stops checkpointing and still expires.
-        $spine->refresh_wall_clock( $task->task_id, MainWP_Child_Backup_Task::WALL_CLOCK_WINDOW_SECONDS );
+        if ( isset( $sub_state['gzip_checkpoint'] ) || ( $restore && ( isset( $sub_state['file_restore']['part_cursor']['tar_preparation'] ) || isset( $sub_state['db_extract']['tar_preparation'] ) ) ) ) {
+            // The CAS now references this version. Never remove a successor's cursor.
+            $prefix  = 'task_substate-' . sanitize_file_name( $task->task_id ) . '-v';
+            $pattern = '/^' . preg_quote( $prefix, '/' ) . '(\d+)\.json$/';
+            foreach ( (array) glob( rtrim( $backup_dir, '/' ) . '/' . $prefix . '*.json' ) as $file ) {
+                if ( preg_match( $pattern, basename( $file ), $match ) && (int) $match[1] < $version ) {
+                    wp_delete_file( $file );
+                }
+            }
+        }
+
+        // Intent checkpoints and heartbeats must not extend a stalled backup's budget.
+        if ( $restore || $progress ) {
+            $spine->refresh_wall_clock( $task->task_id, MainWP_Child_Backup_Task::WALL_CLOCK_WINDOW_SECONDS );
+        }
 
         return $this->slice_result( $new_version, $then_yield );
+    }
+
+    /**
+     * Distinguish durable backup work from intent and lease bookkeeping.
+     *
+     * @param array $before Previously persisted cursor.
+     * @param array $after  Cursor about to be persisted.
+     * @return bool Whether work advanced.
+     */
+    protected function backup_made_progress( $before, $after ) {
+        foreach ( array(
+            'progress'        => array( 'bytes_done', 'files_processed', 'files_scanned' ),
+            'db_cursor'       => array( 'index' ),
+            'gzip_checkpoint' => array( 'tar_position' ),
+            'walk_cursor'     => array( 'count', 'bytes' ),
+            'pack_cursor'     => array( 'line' ),
+        ) as $cursor => $counters ) {
+            foreach ( $counters as $counter ) {
+                // Gzip may contain a partial member that the next slice must discard.
+                if ( 'progress' === $cursor && 'bytes_done' === $counter && isset( $after['gzip_checkpoint'] ) ) {
+                    continue;
+                }
+                if ( (int) ( $after[ $cursor ][ $counter ] ?? 0 ) > (int) ( $before[ $cursor ][ $counter ] ?? 0 ) ) {
+                    return true;
+                }
+            }
+        }
+        if ( ( $after['db_cursor']['index'] ?? 0 ) === ( $before['db_cursor']['index'] ?? 0 )
+            && (int) ( $after['db_cursor']['offset'] ?? 0 ) > (int) ( $before['db_cursor']['offset'] ?? 0 ) ) {
+            return true;
+        }
+        foreach ( array( 'archive_done', 'walk_done', 'diff_done' ) as $done ) {
+            if ( empty( $before[ $done ] ) && ! empty( $after[ $done ] ) ) {
+                return true;
+            }
+        }
+        $before_artifacts = $before['artifacts'] ?? array();
+        if ( isset( $before['artifact'] ) ) {
+            $before_artifacts[] = $before['artifact'];
+        }
+        $hashes = array();
+        foreach ( $before_artifacts as $artifact ) {
+            $hashes[ $artifact['file'] ] = array_merge( $hashes[ $artifact['file'] ] ?? array(), array_intersect_key( $artifact, array_flip( array( 'sha256', 'hash_skipped' ) ) ) );
+        }
+        $after_artifacts = $after['artifacts'] ?? array();
+        if ( isset( $after['artifact'] ) ) {
+            $after_artifacts[] = $after['artifact'];
+        }
+        foreach ( $after_artifacts as $artifact ) {
+            foreach ( array( 'sha256', 'hash_skipped' ) as $result ) {
+                if ( isset( $artifact[ $result ] ) && ! isset( $hashes[ $artifact['file'] ][ $result ] ) ) {
+                    return true;
+                }
+            }
+        }
+        // Walking empty directories and merging runs can advance without adding files.
+        if ( isset( $before['walk_cursor'], $after['walk_cursor'] ) ) {
+            foreach ( array( 'stack', 'runs', 'phase' ) as $key ) {
+                if ( ( $before['walk_cursor'][ $key ] ?? null ) !== ( $after['walk_cursor'][ $key ] ?? null ) ) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     /**
@@ -2133,6 +2248,7 @@ class MainWP_Child_Backup_Task_Runner { // phpcs:ignore Generic.Classes.OpeningB
             if ( ! empty( $sub_state['archive_file'] ) ) {
                 $progress['current_file'] = (string) $sub_state['archive_file'];
                 $partial                  = rtrim( $backup_dir, '/' ) . '/' . $sub_state['archive_file'];
+                clearstatcache( true, $partial );
                 if ( file_exists( $partial ) ) {
                     $progress['bytes_done'] = (int) filesize( $partial );
                 }

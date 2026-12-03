@@ -1299,6 +1299,10 @@ class BackupTaskIncrementalTest extends WP_UnitTestCase {
 		}
 		$out = ( new \MainWP\Child\MainWP_Child_Backup_File_Restorer() )->restore_slice( array(), array( 'parts' => $parts, 'hashes' => $hashes, 'extract_to' => $target ), PHP_INT_MAX );
 		$this->assertNull( $out['error'] );
+		for ( $slice = 1; ! $out['done'] && $slice < 100; ++$slice ) {
+			$out = ( new \MainWP\Child\MainWP_Child_Backup_File_Restorer() )->restore_slice( $out['cursor'], array( 'parts' => $parts, 'hashes' => $hashes, 'extract_to' => $target ), PHP_INT_MAX );
+			$this->assertNull( $out['error'] );
+		}
 		$this->assertTrue( $out['done'] );
 		$entries = array();
 		$iterator = new RecursiveIteratorIterator( new RecursiveDirectoryIterator( $target, FilesystemIterator::SKIP_DOTS ), RecursiveIteratorIterator::SELF_FIRST );
@@ -1448,6 +1452,10 @@ class BackupTaskIncrementalTest extends WP_UnitTestCase {
 			mkdir( $target );
 			$result = ( new \MainWP\Child\MainWP_Child_Backup_File_Restorer() )->restore_slice( array(), array( 'parts' => $parts, 'hashes' => $hashes, 'extract_to' => $target ), PHP_INT_MAX );
 			$this->assertNull( $result['error'] );
+			for ( $slice = 1; ! $result['done'] && $slice < 100; ++$slice ) {
+				$result = ( new \MainWP\Child\MainWP_Child_Backup_File_Restorer() )->restore_slice( $result['cursor'], array( 'parts' => $parts, 'hashes' => $hashes, 'extract_to' => $target ), PHP_INT_MAX );
+				$this->assertNull( $result['error'] );
+			}
 			$this->assertTrue( $result['done'] );
 			$this->assertSame( 'recovered bytes', file_get_contents( $target . '/' . $entry ) );
 			$this->assertSame( 'base bytes', file_get_contents( $target . '/' . basename( $this->site ) . '/kept.txt' ) );

@@ -244,6 +244,79 @@ class Tar_Archiver {
     }
 
     /**
+     * Native run-state checkpoint; null keeps legacy append behavior.
+     *
+     * @var array|null
+     */
+    private $gzipCheckpoint = null;
+
+    /**
+     * State safe to publish after successful member closure.
+     *
+     * @var array|null
+     */
+    private $gzipCommittedCheckpoint = null;
+
+    /**
+     * Compressed offset where this request began writing.
+     *
+     * @var int
+     */
+    private $gzipWriteOffset = 0;
+
+    /**
+     * Restore a native gzip continuation from the task's committed run state.
+     *
+     * @param array $checkpoint Last closed member and captured entry identities.
+     */
+    public function set_gzip_checkpoint( $checkpoint ) {
+        if ( 'tar.gz' !== $this->type ) {
+            return;
+        }
+        $this->gzipCheckpoint          = array(
+            'offset'       => 0,
+            'tar_position' => 0,
+            'entries'      => array(),
+        );
+        $this->gzipCommittedCheckpoint = $this->gzipCheckpoint;
+        if ( isset( $checkpoint['offset'], $checkpoint['tar_position'], $checkpoint['entries'] ) &&
+            is_int( $checkpoint['offset'] ) && $checkpoint['offset'] >= 0 &&
+            is_int( $checkpoint['tar_position'] ) && is_array( $checkpoint['entries'] ) &&
+            count( $checkpoint['entries'] ) === $checkpoint['tar_position'] ) {
+            foreach ( $checkpoint['entries'] as $entry ) {
+                if ( ! is_string( $entry ) || 0 !== strlen( $entry ) % 2 || ( '' !== $entry && ! ctype_xdigit( $entry ) ) ) {
+                    return;
+                }
+            }
+            $this->gzipCheckpoint          = $checkpoint;
+            $this->gzipCommittedCheckpoint = $checkpoint;
+        }
+    }
+
+    /**
+     * Return the last closed and validated gzip member boundary.
+     *
+     * @return array|null
+     */
+    public function get_gzip_checkpoint() {
+        return $this->gzipCommittedCheckpoint;
+    }
+
+    /**
+     * Record an entry only after its complete padded body was written.
+     *
+     * @param string $entryName Captured TAR name, before long-name shortening.
+     */
+    private function checkpoint_entry( $entryName ) {
+        if ( null !== $this->gzipCheckpoint ) {
+            $name                              = $entryName;
+            $this->gzipCheckpoint['entries'][] = bin2hex( $name );
+            ++$this->gzipCheckpoint['tar_position'];
+            $this->resumeEntries[ $name ] = true;
+        }
+    }
+
+    /**
      * Set or clear the traversal time budget.
      *
      * @param int|null $deadline Unix timestamp to stop at, null for unbounded.
@@ -543,8 +616,13 @@ class Tar_Archiver {
 
             $this->add_data( pack( 'a1024', '' ) );
             $this->close();
-            foreach ( $db_files as $db_file ) {
-                wp_delete_file( $db_file );
+            if ( null !== $this->gzipCheckpoint && false === $this->complete_gzip_size( $filepath ) ) {
+                $this->throw_backup_error( MainWP_Backup_Error::ERR_FILE_CORRUPT );
+            }
+            if ( null === $this->gzipCheckpoint ) {
+                foreach ( $db_files as $db_file ) {
+                    wp_delete_file( $db_file );
+                }
             }
 
             $this->complete_pid_file();
@@ -917,7 +995,12 @@ class Tar_Archiver {
      * @used-by Tar_Archiver::add_empty_dir() Fire off the add_empty_directory() function.
      */
     private function add_empty_directory( $entryName, $mode, $uid, $gid, $mtime ) {
-        if ( $this->resumeComplete || isset( $this->resumeEntries[ trim( $entryName ) ] ) ) {
+        $checkpointName = $entryName;
+        $resumeName     = null !== $this->gzipCheckpoint ? $entryName : trim( $entryName );
+        if ( $this->resumeComplete || isset( $this->resumeEntries[ $resumeName ] ) ) {
+            if ( null !== $this->gzipCheckpoint && null !== $this->progressCallback ) {
+                call_user_func( $this->progressCallback );
+            }
             return true;
         }
         if ( self::APPEND === $this->mode ) {
@@ -994,6 +1077,7 @@ class Tar_Archiver {
         $this->add_data( $block );
 
         ++$this->addedEntryCount;
+        $this->checkpoint_entry( $checkpointName );
         return true;
     }
 
@@ -1065,7 +1149,12 @@ class Tar_Archiver {
      * @uses    \MainWP\Child\MainWP_Helper::ends_with()
      */
     private function add_file( $path, $entryName, $bases = null ) { // phpcs:ignore -- Current complexity is the only way to achieve desired results, pull request solutions appreciated.
-        if ( isset( $this->resumeEntries[ trim( $entryName ) ] ) ) {
+        $checkpointName = $entryName;
+        $resumeName     = null !== $this->gzipCheckpoint ? $entryName : trim( $entryName );
+        if ( isset( $this->resumeEntries[ $resumeName ] ) ) {
+            if ( null !== $this->gzipCheckpoint && null !== $this->progressCallback ) {
+                call_user_func( $this->progressCallback );
+            }
             return true;
         }
         if ( $this->backup instanceof MainWP_Backup && $this->backup->is_failed_add_skipped( $path ) ) {
@@ -1120,7 +1209,7 @@ class Tar_Archiver {
                 } catch ( \Exception $e ) {
                     $rslt = false;
                 }
-                if ( true === $rslt && ( ! $this->resumeComplete || isset( $this->resumeEntries[ trim( $entryName ) ] ) ) ) {
+                if ( true === $rslt && ( ! $this->resumeComplete || isset( $this->resumeEntries[ $resumeName ] ) ) ) {
                     if ( $fp ) {
                         fclose( $fp );
                     }
@@ -1288,6 +1377,7 @@ class Tar_Archiver {
         fclose( $fp );
 
         ++$this->addedEntryCount;
+        $this->checkpoint_entry( $checkpointName );
         // The member stays in the archive either way; the site walk ignores this result and reports the
         // change, while the dump and zip_file() callers fail rather than ship a NUL-filled copy.
         return ! $sourceEnded;
@@ -1315,7 +1405,12 @@ class Tar_Archiver {
      * @return bool Return false on failure, true on success.
      */
     private function add_file_from_string( $entryName, $content ) {
-        if ( $this->resumeComplete || isset( $this->resumeEntries[ trim( $entryName ) ] ) ) {
+        $checkpointName = $entryName;
+        $resumeName     = null !== $this->gzipCheckpoint ? $entryName : trim( $entryName );
+        if ( $this->resumeComplete || isset( $this->resumeEntries[ $resumeName ] ) ) {
+            if ( null !== $this->gzipCheckpoint && null !== $this->progressCallback ) {
+                call_user_func( $this->progressCallback );
+            }
             return true;
         }
         $this->log( 'Add from string ' . $entryName );
@@ -1400,6 +1495,7 @@ class Tar_Archiver {
         }
 
         ++$this->addedEntryCount;
+        $this->checkpoint_entry( $checkpointName );
         return true;
     }
 
@@ -1726,6 +1822,16 @@ class Tar_Archiver {
         $this->archivePath     = $filepath;
         $this->archiveWriting  = true;
         $this->gzipMemberBytes = 0;
+        if ( null !== $this->gzipCheckpoint ) {
+            $this->gzipCheckpoint          = array(
+                'offset'       => 0,
+                'tar_position' => 0,
+                'entries'      => array(),
+            );
+            $this->resumeEntries           = array();
+            $this->gzipWriteOffset         = 0;
+            $this->gzipCommittedCheckpoint = $this->gzipCheckpoint;
+        }
         $this->log( 'Creating ' . $filepath );
         if ( $this->debug ) {
             if ( 'tar.bz2' === $this->type ) {
@@ -1760,6 +1866,10 @@ class Tar_Archiver {
         $this->archivePath     = $filepath;
         $this->archiveWriting  = true;
         $this->gzipMemberBytes = 0;
+        if ( null !== $this->gzipCheckpoint ) {
+            clearstatcache( true, $filepath );
+            $this->gzipWriteOffset = filesize( $filepath );
+        }
         $this->log( 'Appending to ' . $filepath );
         if ( $this->debug ) {
             if ( 'tar.bz2' === $this->type ) {
@@ -1802,6 +1912,31 @@ class Tar_Archiver {
      * @throws \Exception Error message.
      */
     public function prepare_append( $filepath ) {
+        if ( null !== $this->gzipCheckpoint ) {
+            clearstatcache( true, $filepath );
+            $offset = $this->gzipCheckpoint['offset'];
+            if ( 0 === $offset || ! is_file( $filepath ) || filesize( $filepath ) < $offset ) {
+                // Released runs have no checkpoint; rebuild rather than infer an entry cursor.
+                $this->mode = self::CREATE;
+                $this->create( $filepath );
+                return;
+            }
+            $handle = fopen( $filepath, 'r+b' );
+            if ( false === $handle ) {
+                $this->throw_backup_error( MainWP_Backup_Error::ERR_TAR_WRITE_FAILED );
+            }
+            $truncated = ftruncate( $handle, $offset );
+            fclose( $handle );
+            if ( ! $truncated ) {
+                $this->throw_backup_error( MainWP_Backup_Error::ERR_TAR_WRITE_FAILED );
+            }
+            foreach ( $this->gzipCheckpoint['entries'] as $entry ) {
+                $this->resumeEntries[ hex2bin( $entry ) ] = true;
+            }
+            $this->mode = self::CREATE;
+            $this->append( $filepath );
+            return;
+        }
         $gzipSize = false;
         if ( 'tar.gz' === $this->type ) {
             $gzipSize = $this->complete_gzip_size( $filepath );
@@ -1861,14 +1996,19 @@ class Tar_Archiver {
      * Count decoded bytes only when every gzip member ends with a valid footer.
      *
      * @param string $filepath Archive path.
+     * @param int    $offset Compressed start of a complete gzip member.
      * @return int|false Decoded size, or false for an incomplete or invalid container.
      */
-    private function complete_gzip_size( $filepath ) {
+    private function complete_gzip_size( $filepath, $offset = 0 ) {
         $handle = fopen( $filepath, 'rb' );
         if ( false === $handle ) {
             return false;
         }
 
+        if ( 0 !== $offset && 0 !== fseek( $handle, $offset ) ) {
+            fclose( $handle );
+            return false;
+        }
         $inflater = null;
         $complete = false;
         $size     = 0;
@@ -1977,6 +2117,15 @@ class Tar_Archiver {
                     }
                     if ( $size !== $this->gzipMemberBytes ) {
                         $this->throw_backup_error( MainWP_Backup_Error::ERR_TAR_WRITE_FAILED );
+                    }
+                    if ( null !== $this->gzipCheckpoint ) {
+                        $decoded = $this->complete_gzip_size( $this->archivePath, $this->gzipWriteOffset );
+                        if ( false === $decoded || ( $decoded & 0xFFFFFFFF ) !== $this->gzipMemberBytes ) {
+                            $this->throw_backup_error( MainWP_Backup_Error::ERR_FILE_CORRUPT );
+                        }
+                        clearstatcache( true, $this->archivePath );
+                        $this->gzipCheckpoint['offset'] = filesize( $this->archivePath );
+                        $this->gzipCommittedCheckpoint  = $this->gzipCheckpoint;
                     }
                 }
             }

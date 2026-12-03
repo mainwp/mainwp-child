@@ -94,6 +94,7 @@ class MainWP_Child_CLI_Restore_Runner {
      *     @type string $error            Human-readable failure message, or ''.
      *     @type string $error_code       The engine error code, or ''.
      *     @type bool   $maintenance_left The site was left in maintenance mode.
+     *     @type array  $notes            Completion notes, on success only.
      * }
      */
     public function run( $archive, $sub_type, $confirmed, $progress = null, $passphrase = '', $bundle = '' ) {
@@ -166,6 +167,7 @@ class MainWP_Child_CLI_Restore_Runner {
                 'error'            => '',
                 'error_code'       => '',
                 'maintenance_left' => false,
+                'notes'            => $this->read_notes( $task ),
             );
         }
 
@@ -393,6 +395,19 @@ class MainWP_Child_CLI_Restore_Runner {
             'message' => $message,
             'code'    => $code,
         );
+    }
+
+    /**
+     * Read the completion notes a finished restore recorded.
+     *
+     * @param object $task Task row.
+     *
+     * @return string[]
+     */
+    protected function read_notes( $task ) {
+        $decoded = json_decode( (string) $task->sub_state, true );
+        $notes   = is_array( $decoded ) && isset( $decoded['verification']['notes'] ) && is_array( $decoded['verification']['notes'] ) ? $decoded['verification']['notes'] : array();
+        return array_values( array_filter( $notes, 'is_string' ) );
     }
 
     /**

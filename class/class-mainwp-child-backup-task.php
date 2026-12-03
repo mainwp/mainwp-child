@@ -1375,7 +1375,8 @@ class MainWP_Child_Backup_Task { // phpcs:ignore Generic.Classes.OpeningBraceSam
             $backup_dir = $dirs[0];
         }
 
-        $sub_state     = $this->read_sub_state( $task, $backup_dir );
+        $sub_state = $this->read_sub_state( $task, $backup_dir );
+        unset( $sub_state['gzip_checkpoint'] );
         $error_message = isset( $sub_state['error']['message'] ) ? $sub_state['error']['message'] : null;
 
         if ( self::is_restore_type( $task->type ) ) {
