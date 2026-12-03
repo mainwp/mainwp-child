@@ -7,7 +7,7 @@ Plugin URI: https://mainwp.com
 Requires at least: 6.2
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 6.5
+Stable tag: 6.5.1
 License: GPLv3 or later
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -136,6 +136,17 @@ Report security bugs found in the source code of the MainWP Child plugin through
 11. Dashboard Insights
 
 == Changelog ==
+
+= 6.5.1 - 12-03-2026 =
+
+* Fixed: Plugin updates now use the requirements of the pending version, including updates that do not specify a minimum PHP version. Activation checks use the requirements of the installed version.
+* Fixed: An existing successful UpdraftPlus backup now counts toward the Dashboard's backup requirement when its last backup date is missing.
+* Fixed: BackWPup archives downloaded directly from the child site could contain extra output that prevented them from opening.
+* Fixed: Large Tar GZip backups now resume where they left off. Long-running backups can continue while they are still making progress.
+* Fixed: Restores from large compressed TAR archives can resume preparation across requests. If preparation times out, the error message explains how to use a plain Tar backup.
+* Fixed: Full restores onto a recreated WordPress installation preserve the destination site's database settings when they differ from the backup.
+* Fixed: Full restores now verify database row counts before the site reopens, preventing new activity from triggering an unnecessary rollback.
+* Updated: Reduced PHP OPcache usage on sites with unused backup integrations.
 
 = 6.5 - 11-17-2026 =
 
