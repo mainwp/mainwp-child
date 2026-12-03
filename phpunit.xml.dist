@@ -16,6 +16,7 @@
         <testsuite name="MainWP Child Test Suite">
             <directory suffix=".php">tests</directory>
             <exclude>tests/bootstrap.php</exclude>
+            <exclude>tests/standalone</exclude>
         </testsuite>
     </testsuites>
 
