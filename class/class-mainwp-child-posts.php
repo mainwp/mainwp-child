@@ -2934,74 +2934,10 @@ class MainWP_Child_Posts { //phpcs:ignore -- NOSONAR - multi methods.
      * @uses \MainWP\Child\MainWP_Utility::upload_image()
      * @uses \MainWP\Child\MainWP_Helper::log_debug()
      */
-    private function update_found_images( &$new_post, $upload_dir, $check_image_existed, &$downloaded_images ) { //phpcs:ignore -- NOSONAR - complex.
+    private function update_found_images( &$new_post, $upload_dir, $check_image_existed, &$downloaded_images ) {
 
-        // Some images have a href tag to click to navigate to the image.. we need to replace this too.
-        $foundMatches = preg_match_all( '/(<a[^>]+href=\"(.*?)\"[^>]*>)?(<img[^>\/]*src=\"((.*?)(png|gif|jpg|jpeg|avif))\")/ix', $new_post['post_content'], $matches, PREG_SET_ORDER );
-
-        $image_replacements = array();
-        if ( $foundMatches > 0 ) {
-            // We found images, now to download them so we can start balbal.
-            foreach ( $matches as $match ) {
-                $hrefLink = $match[2];
-                $imgUrl   = $match[4];
-
-                if ( ! isset( $upload_dir['baseurl'] ) || ( false === strripos( $imgUrl, $upload_dir['baseurl'] ) ) ) { // url of image is not in dashboard site.
-                    continue;
-                }
-
-                if ( preg_match( '/-\d{3}x\d{3}\.[a-zA-Z0-9]{3,4}$/', $imgUrl, $imgMatches ) ) {
-                    $search         = $imgMatches[0];
-                    $replace        = '.' . $match[6];
-                    $originalImgUrl = str_replace( $search, $replace, $imgUrl );
-                } else {
-                    $originalImgUrl = $imgUrl;
-                }
-
-                try {
-                    $image_key = $originalImgUrl;
-                    if ( ! array_key_exists( $image_key, $downloaded_images ) ) {
-                        $downloaded_images[ $image_key ] = MainWP_Utility::upload_image( $image_key, array(), $check_image_existed );
-                    }
-                    $downloadfile = $downloaded_images[ $image_key ];
-                    if ( null === $downloadfile ) {
-                        $extension_position = strrpos( $image_key, '.' );
-                        $failed_pattern     = '#' . preg_quote( substr( $image_key, 0, $extension_position ), '#' ) . '(?:-\d+x\d+)?' . preg_quote( substr( $image_key, $extension_position ), '#' ) . '#';
-                        preg_match_all( $failed_pattern, str_replace( '\/', '/', $new_post['post_content'] ), $failed_matches );
-                        foreach ( $failed_matches[0] as $failed_url ) {
-                            $downloaded_images[ $failed_url ] = null;
-                        }
-                        continue;
-                    }
-                    $localUrl          = $downloadfile['url'];
-                    $linkToReplaceWith = dirname( $localUrl );
-                    if ( '' !== $hrefLink ) {
-                        $server     = MainWP_Child_Keys_Manager::get_encrypted_option( 'mainwp_child_server' );
-                        $serverHost = wp_parse_url( $server, PHP_URL_HOST );
-                        if ( ! empty( $serverHost ) && strpos( $hrefLink, $serverHost ) !== false ) {
-                            $serverHref                        = 'href="' . $serverHost;
-                            $replaceServerHref                 = 'href="' . wp_parse_url( $localUrl, PHP_URL_SCHEME ) . '://' . wp_parse_url( $localUrl, PHP_URL_HOST );
-                            $image_replacements[ $serverHref ] = $replaceServerHref;
-                        }
-                    }
-                    $lnkToReplace = dirname( $imgUrl );
-                    if ( 'http:' !== $lnkToReplace && 'https:' !== $lnkToReplace ) {
-                        $image_replacements[ $imgUrl ]       = $localUrl; // replace src image.
-                        $image_replacements[ $lnkToReplace ] = $linkToReplaceWith;
-                    }
-                } catch ( MainWP_Exception $e ) {
-                    MainWP_Helper::log_debug( $e->getMessage() );
-                }
-            }
-        }
-        foreach ( $downloaded_images as $image_url => $download ) {
-            if ( null === $download ) {
-                $image_replacements[ $image_url ]   = $image_url;
-                $escaped_url                        = str_replace( '/', '\/', $image_url );
-                $image_replacements[ $escaped_url ] = $escaped_url;
-            }
-        }
-        $new_post['post_content'] = strtr( $new_post['post_content'], $image_replacements );
+        $importer                 = MainWP_Post_Image_Importer::for_post( $upload_dir, $check_image_existed, $downloaded_images );
+        $new_post['post_content'] = $importer->rewrite_html( $new_post['post_content'] );
     }
 
     /**
@@ -3015,7 +2951,7 @@ class MainWP_Child_Posts { //phpcs:ignore -- NOSONAR - multi methods.
      *
      * @return mixed array of result.
      */
-    public static function replace_advanced_image( $content, $upload_dir, $withslashes = false ) { //phpcs:ignore -- NOSONAR - complex.
+    public static function replace_advanced_image( $content, $upload_dir, $withslashes = false ) {
         $downloaded_images = array();
         return self::replace_advanced_image_internal( $content, $upload_dir, $withslashes, $downloaded_images );
     }
@@ -3029,90 +2965,10 @@ class MainWP_Child_Posts { //phpcs:ignore -- NOSONAR - multi methods.
      * @param array  $downloaded_images Download results for this import.
      * @return string Post content.
      */
-    private static function replace_advanced_image_internal( $content, $upload_dir, $withslashes, &$downloaded_images ) { //phpcs:ignore -- NOSONAR - complex.
+    private static function replace_advanced_image_internal( $content, $upload_dir, $withslashes, &$downloaded_images ) {
 
-        if ( empty( $upload_dir ) || ! isset( $upload_dir['baseurl'] ) ) {
-            return $content;
-        }
-
-        $dashboard_url = MainWP_Child_Keys_Manager::get_encrypted_option( 'mainwp_child_server' );
-
-        $site_url_destination = get_site_url();
-
-        // to fix url with slashes.
-        if ( $withslashes ) {
-            $site_url_destination = str_replace( '/', '\/', $site_url_destination );
-            $dashboard_url        = str_replace( '/', '\/', $dashboard_url );
-        }
-
-        $foundMatches = preg_match_all( '#(' . preg_quote( $site_url_destination, null ) . ')[^\s<>\"\']*?(\.(png|gif|jpg|jpeg|avif))#ix', $content, $matches, PREG_SET_ORDER );
-
-        $image_replacements = array();
-        if ( 0 < $foundMatches ) {
-
-            $matches_checked = array();
-            $check_double    = array();
-            foreach ( $matches as $match ) {
-                // to avoid double images.
-                if ( ! in_array( $match[0], $check_double ) ) {
-                    $check_double[]    = $match[0];
-                    $matches_checked[] = $match;
-                }
-            }
-            foreach ( $matches_checked as $match ) {
-
-                $imgUrl = $match[0];
-                if ( false === strripos( wp_unslash( $imgUrl ), $upload_dir['baseurl'] ) ) {
-                    continue;
-                }
-
-                if ( preg_match( '/-\d{3}x\d{3}\.[a-zA-Z0-9]{3,4}$/', $imgUrl, $imgMatches ) ) {
-                    $search         = $imgMatches[0];
-                    $replace        = '.' . $match[3];
-                    $originalImgUrl = str_replace( $search, $replace, $imgUrl );
-                } else {
-                    $originalImgUrl = $imgUrl;
-                }
-
-                try {
-                    $image_key = wp_unslash( $originalImgUrl );
-                    if ( ! array_key_exists( $image_key, $downloaded_images ) ) {
-                        $downloaded_images[ $image_key ] = MainWP_Utility::upload_image( $image_key, array(), true );
-                    }
-                    $downloadfile = $downloaded_images[ $image_key ];
-                    if ( null === $downloadfile ) {
-                        $extension_position = strrpos( $image_key, '.' );
-                        $failed_pattern     = '#' . preg_quote( substr( $image_key, 0, $extension_position ), '#' ) . '(?:-\d+x\d+)?' . preg_quote( substr( $image_key, $extension_position ), '#' ) . '#';
-                        preg_match_all( $failed_pattern, str_replace( '\/', '/', $content ), $failed_matches );
-                        foreach ( $failed_matches[0] as $failed_url ) {
-                            $downloaded_images[ $failed_url ] = null;
-                        }
-                        continue;
-                    }
-                    $localUrl          = $downloadfile['url'];
-                    $linkToReplaceWith = dirname( $localUrl );
-                    $lnkToReplace      = dirname( $imgUrl );
-                    if ( 'http:' !== $lnkToReplace && 'https:' !== $lnkToReplace ) {
-                        $image_replacements[ $imgUrl ]       = $localUrl; // replace src image.
-                        $image_replacements[ $lnkToReplace ] = $linkToReplaceWith;
-                    }
-                } catch ( MainWP_Exception $e ) {
-                    // ok.
-                }
-            }
-            if ( false === strripos( $dashboard_url, $site_url_destination ) ) {
-                // replace other images src outside dashboard upload folder.
-                $image_replacements[ $dashboard_url ] = $site_url_destination;
-            }
-        }
-        foreach ( $downloaded_images as $image_url => $download ) {
-            if ( null === $download ) {
-                $image_replacements[ $image_url ]   = $image_url;
-                $escaped_url                        = str_replace( '/', '\/', $image_url );
-                $image_replacements[ $escaped_url ] = $escaped_url;
-            }
-        }
-        return strtr( $content, $image_replacements );
+        $importer = MainWP_Post_Image_Importer::for_post( $upload_dir, true, $downloaded_images );
+        return $importer->rewrite_advanced( $content, $withslashes );
     }
 
     /**
