@@ -5,9 +5,9 @@ Author: mainwp
 Author URI: https://mainwp.com
 Plugin URI: https://mainwp.com
 Requires at least: 6.2
-Tested up to: 7.1
+Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 6.5.1
+Stable tag: 6.5.2
 License: GPLv3 or later
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -136,6 +136,10 @@ Report security bugs found in the source code of the MainWP Child plugin through
 11. Dashboard Insights
 
 == Changelog ==
+
+= 6.5.3 - 12-30-2026 =
+
+* Security: Improved content validation when saving posts received from the Dashboard.
 
 = 6.5.1 - 12-03-2026 =
 
