@@ -550,28 +550,12 @@ class MainWP_Custom_Post_Type {
      * @return array
      */
     private function search_images_v2( $content, $upload_dir, $check_image ) {
-        $failed  = 0;
-        $matches = array();
-        preg_match_all( '/<img[^>\/]*src="((.*?)(png|gif|jpg|jpeg|avif))"/ix', $content, $matches, PREG_SET_ORDER );
-        foreach ( $matches as $match ) {
-            $url = $match[1];
-            if ( false === strripos( $url, $upload_dir['baseurl'] ) ) {
-                continue;
-            }
-            try {
-                $uploaded = MainWP_Utility::upload_image( $url, array(), $check_image );
-                if ( ! is_array( $uploaded ) || empty( $uploaded['url'] ) || ! is_string( $uploaded['url'] ) ) {
-                    ++$failed;
-                    continue;
-                }
-                $content = str_replace( $url, $uploaded['url'], $content );
-            } catch ( MainWP_Exception $e ) {
-                ++$failed;
-            }
-        }
+        $downloads = array();
+        $importer  = MainWP_Post_Image_Importer::for_post( $upload_dir, $check_image, $downloads );
+        $content   = $importer->rewrite_html( $content, false );
         return array(
             'content' => $content,
-            'failed'  => $failed,
+            'failed'  => $importer->get_failed_count(),
         );
     }
 
@@ -641,60 +625,10 @@ class MainWP_Custom_Post_Type {
      *
      * @uses \MainWP\Child\MainWP_Utility::upload_image()
      */
-    private function search_images( $post_content, $upload_dir, $check_image = false ) { //phpcs:ignore -- NOSONAR - complex.
-        $foundMatches = preg_match_all( '/(<a[^>]+href=\"(.*?)\"[^>]*>)?(<img[^>\/]*src=\"((.*?)(png|gif|jpg|jpeg|avif))\")/ix', $post_content, $matches, PREG_SET_ORDER );
-        if ( $foundMatches > 0 ) {
-            foreach ( $matches as $match ) {
-                $hrefLink = $match[2];
-                $imgUrl   = $match[4];
-
-                if ( ! isset( $upload_dir['baseurl'] ) || ( false === strripos( $imgUrl, $upload_dir['baseurl'] ) ) ) {
-                    continue;
-                }
-
-                if ( preg_match( '/-\d{3}x\d{3}\.[a-zA-Z0-9]{3,4}$/', $imgUrl, $imgMatches ) ) {
-                    $search         = $imgMatches[0];
-                    $replace        = '.' . $match[6];
-                    $originalImgUrl = str_replace( $search, $replace, $imgUrl );
-                } else {
-                    $originalImgUrl = $imgUrl;
-                }
-
-                try {
-                    $downloadfile = MainWP_Utility::upload_image( $originalImgUrl, array(), $check_image );
-                    if ( null === $downloadfile ) {
-                        continue;
-                    }
-                    $localUrl          = $downloadfile['url'];
-                    $linkToReplaceWith = dirname( $localUrl );
-                    if ( '' !== $hrefLink ) {
-                        $server     = MainWP_Child_Keys_Manager::get_encrypted_option( 'mainwp_child_server' );
-                        $serverHost = wp_parse_url( $server, PHP_URL_HOST );
-                        if ( ! empty( $serverHost ) && strpos( $hrefLink, $serverHost ) !== false ) {
-                            $serverHref        = 'href="' . $serverHost;
-                            $replaceServerHref = 'href="' . wp_parse_url( $localUrl, PHP_URL_SCHEME ) . '://' . wp_parse_url( $localUrl, PHP_URL_HOST );
-                            $post_content      = str_replace( $serverHref, $replaceServerHref, $post_content );
-                        } elseif ( strpos( $hrefLink, 'http' ) !== false ) {
-                            $lnkToReplace = dirname( $hrefLink );
-                            if ( 'http:' !== $lnkToReplace && 'https:' !== $lnkToReplace ) {
-                                $post_content = str_replace( $imgUrl, $localUrl, $post_content ); // replace src image.
-                                $post_content = str_replace( $lnkToReplace, $linkToReplaceWith, $post_content );
-                            }
-                        }
-                    }
-
-                    $lnkToReplace = dirname( $imgUrl );
-                    if ( 'http:' !== $lnkToReplace && 'https:' !== $lnkToReplace ) {
-                        $post_content = str_replace( $imgUrl, $localUrl, $post_content ); // replace src image.
-                        $post_content = str_replace( $lnkToReplace, $linkToReplaceWith, $post_content );
-                    }
-                } catch ( MainWP_Exception $e ) {
-                    // ok!
-                }
-            }
-        }
-
-        return $post_content;
+    private function search_images( $post_content, $upload_dir, $check_image = false ) {
+        $downloads = array();
+        $importer  = MainWP_Post_Image_Importer::for_post( $upload_dir, $check_image, $downloads );
+        return $importer->rewrite_html( $post_content );
     }
 
     /**
